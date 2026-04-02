@@ -136,6 +136,8 @@ celerybeat.pid
 
 # Environments
 .env
+.env.*
+!.env.example
 .envrc
 .venv
 env/
@@ -143,6 +145,21 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+
+# UTT bot runtime artifacts and sensitive local state
+utt_bot/browser_data/
+utt_bot/logs/
+utt_bot/screenshots/
+utt_bot/state/
+utt_bot/data/historical/
+utt_bot/execution_log.json
+utt_bot/execution_log.jsonl
+utt_bot/notifications.log
+utt_bot/sentiment_mem_stdout.txt
+utt_bot/sentiment_mem_stderr.txt
+utt_bot/optimization/study.pkl
+utt_bot/optimization/validation_results.json
+utt_bot/optimization/optimization_report.txt
 
 # Spyder project settings
 .spyderproject
