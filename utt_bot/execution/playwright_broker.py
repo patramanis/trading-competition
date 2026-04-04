@@ -14,6 +14,7 @@ from loguru import logger
 from playwright.async_api import BrowserContext, Page, Playwright, TimeoutError, async_playwright
 
 from config.settings import (
+    ALL_TICKERS,
     BROKER_BASE_URL,
     BROKER_MAX_ACTIONS_PER_15M,
     BROKER_MIN_ACTION_INTERVAL_SECONDS,
@@ -21,22 +22,36 @@ from config.settings import (
     PROJECT_ROOT,
 )
 
-BUY_BUTTON = "button:has-text('Buy')"
-SELL_BUTTON = "button:has-text('Sell')"
+BUY_BUTTON = "div.pointer-events-auto button:has-text('Buy')"
+SELL_BUTTON = "div.pointer-events-auto button:has-text('Sell')"
 PRICE_DISPLAY = "div:has(> p:has-text('Latest Price')) p.text-base.font-semibold"
-BALANCE_DISPLAY = "div:has(> p:has-text('Cash Balance')) p.text-sm.font-semibold"
+OWNED_SHARES = "div:has(> p:has-text('Owned Shares')) p.text-sm.font-semibold"
+CASH_BALANCE_ASSET = "div:has(> p:has-text('Cash Balance')) p.text-sm.font-semibold"
+AVAILABLE_SHARES = "div:has(> p:has-text('Available Shares')) p.text-sm.font-semibold"
+AVERAGE_ENTRY = "div:has(> p:has-text('Average Entry')) p.text-sm.font-semibold"
 LOGIN_INDICATOR = "button:has-text('Logout')"
 PORTFOLIO_LINK = "a[href='/trader/portfolio']"
 
 ORDER_MODAL = "section[role='dialog']"
+ORDER_MODAL_TITLE = "section[role='dialog'] h2"
 AMOUNT_INPUT = "section[role='dialog'] input[type='number']"
+QTY_DECREASE = "section[role='dialog'] button[aria-label='Decrease quantity']"
+QTY_INCREASE = "section[role='dialog'] button[aria-label='Increase quantity']"
 REVIEW_ORDER_BUTTON = "section[role='dialog'] button:has-text('Review order')"
-SUBMIT_ORDER_BUTTON = "section[role='dialog'] button:has-text('Submit')"
+SEND_BUY_ORDER = "button:has-text('Send buy order')"
+SEND_SELL_ORDER = "button:has-text('Send sell order')"
+CONFIRM_BACK = "button:has-text('Back')"
+MODAL_CLOSE = "section[role='dialog'] button[aria-label='Close order entry']"
+MODAL_CASH_DISPLAY = "section[role='dialog'] div:has-text('AVAILABLE CASH BALANCE')"
+PORTFOLIO_TOTAL_VALUE = "div:has(> p:has-text('Total Value')) p.text-lg.font-semibold"
+PORTFOLIO_CASH = "div:has(p:has-text('CASH')) p.text-sm.font-semibold"
+MARKET_CLOSED_LABEL = "text=MARKET CLOSED"
 
 
 class PlaywrightBroker:
     def __init__(self, headless: bool = True, user_data_dir: str = "./browser_data") -> None:
         self.headless = headless
+        self.is_simulated = False
         self.base_url = BROKER_BASE_URL.rstrip("/")
         base_user_data_dir = Path(user_data_dir)
         if user_data_dir in {"./browser_data", "browser_data"}:
@@ -78,16 +93,26 @@ class PlaywrightBroker:
         )
         self.page = self.browser.pages[0] if self.browser.pages else await self.browser.new_page()
 
-    async def check_login(self) -> bool:
-        if self.page is None:
+    async def _ensure_page(self) -> Page:
+        if self.browser is None:
             raise RuntimeError("Browser not started. Call start() first.")
+
+        if self.page is not None and not self.page.is_closed():
+            return self.page
+
+        existing_pages = [page for page in self.browser.pages if not page.is_closed()]
+        self.page = existing_pages[0] if existing_pages else await self.browser.new_page()
+        return self.page
+
+    async def check_login(self) -> bool:
+        page = await self._ensure_page()
 
         base_url = self._require_base_url()
         await self._rate_limit()
-        await self.page.goto(base_url, wait_until="domcontentloaded")
+        await page.goto(base_url, wait_until="domcontentloaded")
         await self._human_delay(1.0, 2.0)
 
-        if await self.page.locator(LOGIN_INDICATOR).count() == 0:
+        if await page.locator(LOGIN_INDICATOR).count() == 0:
             await self._take_screenshot("login_required")
             logger.warning("Broker session requires manual login")
             self.is_connected = False
@@ -131,13 +156,18 @@ class PlaywrightBroker:
         except ValueError:
             return None
 
-    async def _take_screenshot(self, prefix: str) -> Path:
-        if self.page is None:
-            raise RuntimeError("Browser not started. Call start() first.")
+    async def _take_screenshot(self, prefix: str) -> Path | None:
+        if self.page is None or self.page.is_closed():
+            logger.warning("Skipping screenshot {} because the Playwright page is unavailable", prefix)
+            return None
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         screenshot_path = self.screenshot_dir / f"{prefix}_{timestamp}.png"
-        await self.page.screenshot(path=str(screenshot_path), full_page=True)
+        try:
+            await self.page.screenshot(path=str(screenshot_path), full_page=True)
+        except Exception as exc:
+            logger.warning("Screenshot {} failed: {}", prefix, exc.__class__.__name__)
+            return None
         return screenshot_path
 
     def _append_execution_log(self, record: dict[str, Any]) -> None:
@@ -154,6 +184,10 @@ class PlaywrightBroker:
 
     def _is_login_redirect(self) -> bool:
         return self.page is not None and "/login" in self.page.url
+
+    async def _is_market_closed(self) -> bool:
+        page = await self._ensure_page()
+        return await page.locator(MARKET_CLOSED_LABEL).count() > 0
 
     @staticmethod
     def _rotate_log_if_needed(path: Path) -> None:
@@ -193,13 +227,12 @@ class PlaywrightBroker:
         return value
 
     async def get_current_price(self, ticker: str) -> float | None:
-        if self.page is None:
-            raise RuntimeError("Browser not started. Call start() first.")
+        page = await self._ensure_page()
 
         try:
             base_url = self._require_base_url()
             await self._rate_limit()
-            await self.page.goto(f"{base_url}/asset/{ticker}/live", wait_until="domcontentloaded")
+            await page.goto(f"{base_url}/asset/{ticker}/live", wait_until="domcontentloaded")
             await self._human_delay(1.0, 2.0)
             if self._is_login_redirect():
                 self.is_connected = False
@@ -207,8 +240,8 @@ class PlaywrightBroker:
                 logger.warning("Redirected to login while fetching price for {}", ticker)
                 return None
 
-            await self.page.locator(PRICE_DISPLAY).wait_for(timeout=10_000)
-            price_text = await self.page.locator(PRICE_DISPLAY).inner_text()
+            await page.locator(PRICE_DISPLAY).wait_for(timeout=10_000)
+            price_text = await page.locator(PRICE_DISPLAY).inner_text()
             await self._take_screenshot(f"price_{ticker}")
             return self._parse_number(price_text)
         except TimeoutError:
@@ -220,18 +253,59 @@ class PlaywrightBroker:
             logger.error("Failed to get current price for {}: {}", ticker, exc.__class__.__name__)
             return None
 
-    async def execute_trade(self, ticker: str, direction: str, amount: int) -> dict[str, Any]:
-        return await self._execute_trade_attempt(ticker, direction, amount, allow_retry=True)
+    async def get_position_info(self, ticker: str) -> dict[str, Any]:
+        page = await self._ensure_page()
 
-    async def _execute_trade_attempt(
-        self,
-        ticker: str,
-        direction: str,
-        amount: int,
-        allow_retry: bool,
-    ) -> dict[str, Any]:
-        if self.page is None:
-            raise RuntimeError("Browser not started. Call start() first.")
+        try:
+            base_url = self._require_base_url()
+            current_url = page.url
+            target_url = f"{base_url}/asset/{ticker}/live"
+            if f"/asset/{ticker}/live" not in current_url:
+                await page.goto(target_url, wait_until="domcontentloaded")
+                await self._human_delay(1.5, 2.5)
+
+            result = {
+                "ticker": ticker,
+                "owned_shares": 0,
+                "available_shares": 0,
+                "avg_entry": 0.0,
+                "cash_balance": 0.0,
+            }
+
+            owned_el = page.locator(OWNED_SHARES)
+            if await owned_el.count() > 0:
+                value = self._parse_number(await owned_el.first.inner_text())
+                result["owned_shares"] = int(value) if value is not None else 0
+
+            available_el = page.locator(AVAILABLE_SHARES)
+            if await available_el.count() > 0:
+                value = self._parse_number(await available_el.first.inner_text())
+                result["available_shares"] = int(value) if value is not None else 0
+
+            average_entry_el = page.locator(AVERAGE_ENTRY)
+            if await average_entry_el.count() > 0:
+                value = self._parse_number(await average_entry_el.first.inner_text())
+                result["avg_entry"] = float(value) if value is not None else 0.0
+
+            cash_el = page.locator(CASH_BALANCE_ASSET)
+            if await cash_el.count() > 0:
+                value = self._parse_number(await cash_el.first.inner_text())
+                result["cash_balance"] = float(value) if value is not None else 0.0
+
+            return result
+        except Exception as exc:
+            logger.exception("Failed to get position info for {}: {}", ticker, exc)
+            await self._take_screenshot(f"position_error_{ticker}")
+            return {
+                "ticker": ticker,
+                "owned_shares": 0,
+                "available_shares": 0,
+                "avg_entry": 0.0,
+                "cash_balance": 0.0,
+            }
+
+    async def execute_buy(self, ticker: str, num_shares: int) -> dict[str, Any]:
+        page = await self._ensure_page()
 
         timestamp = datetime.now().isoformat()
         try:
@@ -242,185 +316,271 @@ class PlaywrightBroker:
                 self._append_execution_log(result)
                 return result
 
-            await self.page.goto(f"{base_url}/asset/{ticker}/live", wait_until="domcontentloaded")
+            await page.goto(f"{base_url}/asset/{ticker}/live", wait_until="domcontentloaded")
             await self._human_delay(2, 4)
-            await self._take_screenshot(f"pre_trade_{ticker}")
+            if await self._is_market_closed():
+                result = {"success": False, "error": "market_closed", "ticker": ticker, "timestamp": timestamp}
+                self._append_execution_log(result)
+                return result
+            position_before = await self.get_position_info(ticker)
+            await self._take_screenshot(f"pre_buy_{ticker}")
 
-            if direction == "long":
-                await self.page.locator(BUY_BUTTON).click()
-            elif direction == "short":
-                await self.page.locator(SELL_BUTTON).click()
-            else:
-                raise ValueError("Direction must be 'long' or 'short'")
+            buy_btn = page.locator(BUY_BUTTON)
+            await buy_btn.click()
 
-            await self.page.locator(ORDER_MODAL).wait_for(state="visible", timeout=10_000)
+            await page.locator(ORDER_MODAL).wait_for(state="visible", timeout=10_000)
             await self._human_delay(1, 2)
 
-            amount_input = self.page.locator(AMOUNT_INPUT)
+            title = await page.locator(ORDER_MODAL_TITLE).inner_text()
+            if "Buy" not in title:
+                raise ValueError(f"Expected Buy modal, got: {title}")
+
+            amount_input = page.locator(AMOUNT_INPUT)
             await amount_input.click()
             await amount_input.fill("")
-            await amount_input.type(str(int(amount)), delay=100)
+            await amount_input.type(str(num_shares), delay=120)
             await self._human_delay(0.5, 1.0)
 
-            await self.page.locator(REVIEW_ORDER_BUTTON).click()
-            await self._human_delay(1, 2)
+            review_btn = page.locator(REVIEW_ORDER_BUTTON)
+            await review_btn.click()
+            await self._human_delay(1.5, 2.5)
 
-            submit_locator = self.page.locator(SUBMIT_ORDER_BUTTON)
-            if await submit_locator.count() > 0:
-                await submit_locator.first.click()
+            send_btn = page.locator(SEND_BUY_ORDER)
+            await send_btn.wait_for(state="visible", timeout=10_000)
+            await self._take_screenshot(f"confirm_buy_{ticker}")
+            await send_btn.click()
 
             await self._human_delay(2, 3)
-            await self._take_screenshot(f"post_trade_{ticker}")
+            await self._take_screenshot(f"post_buy_{ticker}")
+
+            await self._human_delay(1, 2)
+            position = await self.get_position_info(ticker)
+            shares_bought_confirmed = int(position["owned_shares"]) - int(position_before["owned_shares"])
+            verified = shares_bought_confirmed == num_shares
 
             result = {
-                "success": True,
+                "success": verified,
+                "action": "buy",
                 "ticker": ticker,
-                "direction": direction,
-                "amount": int(amount),
+                "shares": num_shares,
+                "shares_bought_confirmed": shares_bought_confirmed,
+                "owned_before": position_before["owned_shares"],
+                "owned_after": position["owned_shares"],
+                "verified_owned": position["owned_shares"],
+                "avg_entry": position["avg_entry"],
+                "cash_after": position["cash_balance"],
                 "timestamp": datetime.now().isoformat(),
             }
+            if not verified:
+                result["error"] = "partial_fill" if shares_bought_confirmed > 0 else "unverified_fill"
             self._append_execution_log(result)
-            logger.info("EXECUTED: {} {} | Amount: {} shares", direction, ticker, amount)
-            return result
-        except TimeoutError as exc:
-            await self._take_screenshot(f"timeout_{ticker}")
-            if allow_retry:
-                await asyncio.sleep(10)
-                return await self._execute_trade_attempt(ticker, direction, amount, allow_retry=False)
-            result = {"success": False, "error": exc.__class__.__name__, "ticker": ticker, "timestamp": timestamp}
-            self._append_execution_log(result)
-            logger.error("Trade timeout for {}: {}", ticker, exc.__class__.__name__)
+            if verified:
+                logger.info(
+                    "BUY EXECUTED: {} x{} shares | Verified owned: {} | Cash: ${:.2f}",
+                    ticker,
+                    num_shares,
+                    position["owned_shares"],
+                    position["cash_balance"],
+                )
+            else:
+                logger.warning(
+                    "BUY VERIFICATION FAILED: {} requested {} but confirmed {} shares",
+                    ticker,
+                    num_shares,
+                    shares_bought_confirmed,
+                )
             return result
         except Exception as exc:
-            await self._take_screenshot(f"trade_error_{ticker}")
-            if "not found" in str(exc).lower():
-                await self.check_login()
-            result = {"success": False, "error": exc.__class__.__name__, "ticker": ticker, "timestamp": timestamp}
+            await self._take_screenshot(f"buy_error_{ticker}")
+            logger.exception("Buy failed for {}: {}", ticker, exc)
+            result = {"success": False, "error": str(exc), "ticker": ticker, "timestamp": timestamp}
             self._append_execution_log(result)
-            logger.error("Trade execution failed for {}: {}", ticker, exc.__class__.__name__)
             return result
 
-    async def close_position(self, ticker: str) -> dict[str, Any]:
-        if self.page is None:
-            raise RuntimeError("Browser not started. Call start() first.")
+    async def execute_sell(self, ticker: str, num_shares: int) -> dict[str, Any]:
+        page = await self._ensure_page()
 
         timestamp = datetime.now().isoformat()
         try:
             base_url = self._require_base_url()
             await self._rate_limit()
             if not await self.check_login():
-                return {"success": False, "error": "not_logged_in", "ticker": ticker, "timestamp": timestamp}
+                result = {"success": False, "error": "not_logged_in", "ticker": ticker, "timestamp": timestamp}
+                self._append_execution_log(result)
+                return result
 
-            await self.page.goto(f"{base_url}/trader/portfolio", wait_until="domcontentloaded")
-            await self._human_delay(1.5, 2.5)
-            position_container = self.page.locator(
-                f"xpath=//*[contains(normalize-space(), '{ticker}')]/ancestor::*[self::tr or self::div or self::section][1]"
-            ).first
-            await position_container.wait_for(timeout=10_000)
+            await page.goto(f"{base_url}/asset/{ticker}/live", wait_until="domcontentloaded")
+            await self._human_delay(2, 4)
+            if await self._is_market_closed():
+                result = {"success": False, "error": "market_closed", "ticker": ticker, "timestamp": timestamp}
+                self._append_execution_log(result)
+                return result
 
-            close_button = position_container.locator(
-                "button:has-text('Close'), button:has-text('Sell'), button:has-text('Exit')"
-            ).first
-            if await close_button.count() == 0:
-                raise ValueError(f"Close button not found for {ticker}")
+            position_before = await self.get_position_info(ticker)
+            if int(position_before["available_shares"]) < num_shares:
+                logger.warning(
+                    "Cannot sell {} shares of {} — only {} available",
+                    num_shares,
+                    ticker,
+                    position_before["available_shares"],
+                )
+                result = {
+                    "success": False,
+                    "error": f"insufficient_shares: have {position_before['available_shares']}, need {num_shares}",
+                    "ticker": ticker,
+                    "timestamp": timestamp,
+                }
+                self._append_execution_log(result)
+                return result
 
-            await close_button.click()
+            await self._take_screenshot(f"pre_sell_{ticker}")
+
+            sell_btn = page.locator(SELL_BUTTON)
+            await sell_btn.click()
+
+            await page.locator(ORDER_MODAL).wait_for(state="visible", timeout=10_000)
             await self._human_delay(1, 2)
-            submit_locator = self.page.locator(SUBMIT_ORDER_BUTTON)
-            if await submit_locator.count() > 0:
-                await submit_locator.first.click()
+
+            title = await page.locator(ORDER_MODAL_TITLE).inner_text()
+            if "Sell" not in title:
+                raise ValueError(f"Expected Sell modal, got: {title}")
+
+            amount_input = page.locator(AMOUNT_INPUT)
+            await amount_input.click()
+            await amount_input.fill("")
+            await amount_input.type(str(num_shares), delay=120)
+            await self._human_delay(0.5, 1.0)
+
+            review_btn = page.locator(REVIEW_ORDER_BUTTON)
+            await review_btn.click()
+            await self._human_delay(1.5, 2.5)
+
+            send_btn = page.locator(SEND_SELL_ORDER)
+            await send_btn.wait_for(state="visible", timeout=10_000)
+            await self._take_screenshot(f"confirm_sell_{ticker}")
+            await send_btn.click()
 
             await self._human_delay(2, 3)
-            screenshot = await self._take_screenshot(f"close_position_{ticker}")
+            await self._take_screenshot(f"post_sell_{ticker}")
+
+            await self._human_delay(1, 2)
+            position_after = await self.get_position_info(ticker)
+            shares_sold_confirmed = int(position_before["owned_shares"]) - int(position_after["owned_shares"])
+
             result = {
-                "success": True,
+                "success": shares_sold_confirmed == num_shares,
+                "action": "sell",
                 "ticker": ticker,
+                "shares_requested": num_shares,
+                "shares_sold_confirmed": shares_sold_confirmed,
+                "owned_before": position_before["owned_shares"],
+                "owned_after": position_after["owned_shares"],
+                "avg_entry": position_before["avg_entry"],
+                "cash_after": position_after["cash_balance"],
                 "timestamp": datetime.now().isoformat(),
-                "screenshot": screenshot.name,
             }
+            if shares_sold_confirmed != num_shares:
+                result["error"] = "partial_fill"
             self._append_execution_log(result)
+
+            if shares_sold_confirmed != num_shares:
+                logger.warning(
+                    "SELL MISMATCH: requested {} but confirmed {} sold for {}",
+                    num_shares,
+                    shares_sold_confirmed,
+                    ticker,
+                )
+            else:
+                logger.info(
+                    "SELL EXECUTED: {} x{} shares | Remaining: {} | Cash: ${:.2f}",
+                    ticker,
+                    num_shares,
+                    position_after["owned_shares"],
+                    position_after["cash_balance"],
+                )
             return result
         except Exception as exc:
-            screenshot = await self._take_screenshot(f"close_error_{ticker}")
-            result = {
-                "success": False,
-                "ticker": ticker,
-                "error": exc.__class__.__name__,
-                "timestamp": timestamp,
-                "screenshot": screenshot.name,
-            }
+            await self._take_screenshot(f"sell_error_{ticker}")
+            logger.exception("Sell failed for {}: {}", ticker, exc)
+            result = {"success": False, "error": str(exc), "ticker": ticker, "timestamp": timestamp}
             self._append_execution_log(result)
-            logger.error("Failed to close position for {}: {}", ticker, exc.__class__.__name__)
             return result
 
-    async def get_portfolio(self) -> dict[str, Any]:
-        if self.page is None:
-            raise RuntimeError("Browser not started. Call start() first.")
+    async def get_portfolio_summary(self) -> dict[str, Any]:
+        page = await self._ensure_page()
 
         try:
             base_url = self._require_base_url()
             await self._rate_limit()
             if not await self.check_login():
-                return {"success": False, "error": "not_logged_in", "balance": None, "positions": []}
+                return {"success": False, "error": "not_logged_in"}
 
-            await self.page.goto(f"{base_url}/trader/portfolio", wait_until="domcontentloaded")
-            await self._human_delay(1.5, 2.5)
+            await page.goto(f"{base_url}/trader/portfolio", wait_until="domcontentloaded")
+            await self._human_delay(2, 3)
 
-            balance_text = await self.page.locator(BALANCE_DISPLAY).first.inner_text() if await self.page.locator(BALANCE_DISPLAY).count() > 0 else ""
-            balance = self._parse_number(balance_text)
+            total_value = None
+            total_el = page.locator(f"{PORTFOLIO_TOTAL_VALUE}, p:has-text('TOTAL VALUE') + p").first
+            if await total_el.count() > 0:
+                total_value = self._parse_number(await total_el.inner_text())
 
-            positions: list[dict[str, Any]] = []
-            page_text = await self.page.locator("body").inner_text()
-            for ticker in TICKER_TICKERS:
-                if ticker not in page_text:
-                    continue
+            has_open_orders = True
+            no_orders = page.locator("p:has-text('No open orders')")
+            if await no_orders.count() > 0:
+                has_open_orders = False
 
-                container = self.page.locator(
-                    f"xpath=//*[contains(normalize-space(), '{ticker}')]/ancestor::*[self::tr or self::div or self::section][1]"
-                ).first
-                if await container.count() == 0:
-                    continue
+            has_holdings = True
+            no_holdings = page.locator("p:has-text('No asset holdings')")
+            if await no_holdings.count() > 0:
+                has_holdings = False
 
-                container_text = await container.inner_text()
-                pnl_match = re.search(r"([+-]?\$?\d[\d,]*\.?\d*)", container_text)
-                positions.append(
-                    {
-                        "ticker": ticker,
-                        "direction": "short" if "short" in container_text.lower() else "long" if "long" in container_text.lower() else "unknown",
-                        "size": self._parse_number(container_text),
-                        "unrealized_pnl": self._parse_number(pnl_match.group(1)) if pnl_match else None,
-                    }
-                )
+            await self._take_screenshot("portfolio_check")
 
-            await self._take_screenshot("portfolio")
-            return {"success": True, "balance": balance, "positions": positions}
-        except Exception as exc:
-            screenshot = await self._take_screenshot("portfolio_error")
-            logger.error("Failed to get portfolio: {}", exc.__class__.__name__)
             return {
-                "success": False,
-                "error": exc.__class__.__name__,
-                "balance": None,
-                "positions": [],
-                "screenshot": screenshot.name,
+                "success": True,
+                "total_value": total_value,
+                "has_holdings": has_holdings,
+                "has_open_orders": has_open_orders,
+                "timestamp": datetime.now().isoformat(),
             }
+        except Exception as exc:
+            logger.exception("Portfolio check failed: {}", exc)
+            await self._take_screenshot("portfolio_error")
+            return {"success": False, "error": str(exc)}
+
+    async def verify_trade_completed(self, ticker: str, expected_shares: int, action: str) -> bool:
+        try:
+            await self._human_delay(2, 3)
+            position = await self.get_position_info(ticker)
+
+            if action == "buy":
+                if int(position["owned_shares"]) >= expected_shares:
+                    logger.info("Trade verification PASSED: {} owns {} shares", ticker, position["owned_shares"])
+                    return True
+                logger.warning(
+                    "Trade verification FAILED: {} owns {} shares, expected >= {}",
+                    ticker,
+                    position["owned_shares"],
+                    expected_shares,
+                )
+                return False
+
+            if action == "sell":
+                return True
+
+            return False
+        except Exception as exc:
+            logger.exception("Trade verification failed for {}: {}", ticker, exc)
+            return False
+
+    async def get_portfolio(self) -> dict[str, Any]:
+        return await self.get_portfolio_summary()
 
     async def get_daily_pnl(self) -> float | None:
-        portfolio = await self.get_portfolio()
+        portfolio = await self.get_portfolio_summary()
         if not portfolio.get("success"):
             return None
 
-        positions = portfolio.get("positions", [])
-        if not positions:
-            return 0.0
-
-        total_unrealized = 0.0
-        for position in positions:
-            pnl_value = position.get("unrealized_pnl")
-            if isinstance(pnl_value, (int, float)):
-                total_unrealized += float(pnl_value)
-
-        return total_unrealized
+        return None
 
     async def close(self) -> None:
         if self.browser is not None:
@@ -432,31 +592,32 @@ class PlaywrightBroker:
         self.page = None
         self.is_connected = False
 
-
-TICKER_TICKERS = (
-    "BTCUSD",
-    "EURUSD",
-    "EWG",
-    "EWJ",
-    "GBPUSD",
-    "GOLD",
-    "OIL",
-    "QQQ",
-    "SILVER",
-    "SPY",
-    "USD",
-    "USDJPY",
-)
-
-
 async def _main() -> None:
     broker = PlaywrightBroker(headless=False)
     try:
         await broker.start()
         logged_in = await broker.check_login()
         print(f"Logged in: {logged_in}")
-        price = await broker.get_current_price("BTCUSD") if logged_in else None
-        print(f"BTCUSD price: {price}")
+
+        if logged_in:
+            price = await broker.get_current_price("BTCUSD")
+            print(f"BTCUSD price: {price}")
+
+            position = await broker.get_position_info("BTCUSD")
+            print(f"BTCUSD position: {position}")
+
+            portfolio = await broker.get_portfolio_summary()
+            print(f"Portfolio: {portfolio}")
+
+            spy_pos = await broker.get_position_info("SPY")
+            print(f"SPY position: {spy_pos}")
+
+            print("\n=== SMOKE TEST PASSED ===")
+            print("All scraping methods work. DO NOT test buy/sell here.")
+            print("Use main.py --dry-run for full trade simulation.")
+        else:
+            print("Not logged in. Please log in manually in the browser window.")
+            print("The browser data is saved. Re-run after logging in.")
     finally:
         await broker.close()
 

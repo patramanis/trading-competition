@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -448,7 +449,7 @@ class CompetitionBacktester:
         period_scores: list[float] = []
         penalties = 0.0
 
-        for resolved_period in self.resolved_train_periods:
+        for step_index, resolved_period in enumerate(self.resolved_train_periods):
             result = self.simulate_period(params, *resolved_period)
             period_scores.append(float(result["total_points"]))
 
@@ -463,23 +464,34 @@ class CompetitionBacktester:
             if float(result["max_drawdown"]) > 2000:
                 penalties -= 1500
 
+            intermediate_score = float(np.mean(period_scores)) + penalties
+            trial.report(intermediate_score, step=step_index)
+            if trial.should_prune():
+                raise optuna.TrialPruned()
+
         average_points = float(np.mean(period_scores)) if period_scores else -5000.0
         score = average_points + penalties
         trial.set_user_attr("normalized_params", self._serialize_json(params))
         return score
 
     def optimize(self, n_trials: int = 500, n_jobs: int = 2) -> dict[str, Any]:
+        parallel_jobs = max(1, min(n_jobs, os.cpu_count() or n_jobs))
+        startup_trials = min(max(10, n_trials // 20), 25)
         study = optuna.create_study(
             direction="maximize",
             sampler=optuna.samplers.TPESampler(seed=42),
-            pruner=optuna.pruners.MedianPruner(n_startup_trials=50),
+            pruner=optuna.pruners.MedianPruner(
+                n_startup_trials=startup_trials,
+                n_warmup_steps=1,
+                interval_steps=1,
+            ),
         )
 
         study.optimize(
             self.objective,
             n_trials=n_trials,
-            n_jobs=min(n_jobs, 2),
-            show_progress_bar=True,
+            n_jobs=parallel_jobs,
+            show_progress_bar=parallel_jobs == 1,
         )
 
         best_params = self._build_parameter_set(study.best_params)

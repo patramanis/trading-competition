@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, time
 import os
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
@@ -62,6 +64,17 @@ TICKER_MAP: dict[str, dict[str, str]] = {
     },
 }
 
+PRICE_SCALE_DIVISORS: dict[str, float] = {
+    "BTCUSD": 100.0,
+    "SPY": 10.0,
+    "QQQ": 10.0,
+}
+
+TRADING_TIMEZONE = ZoneInfo("Europe/Zagreb")
+GREECE_TIMEZONE = ZoneInfo("Europe/Athens")
+MARKET_OPEN_TIME = time(hour=2, minute=0)
+MARKET_CLOSE_TIME = time(hour=23, minute=0)
+
 ALL_TICKERS: tuple[str, ...] = tuple(TICKER_MAP.keys())
 TOTAL_TICKERS = len(ALL_TICKERS)
 
@@ -74,6 +87,10 @@ PER_TRADE_STOP_LOSS = -100
 PER_TRADE_TAKE_PROFIT = 150
 MAX_POSITION_PCT = 0.15
 MIN_ACTIVE_DAYS = 10
+
+# Live calibration multipliers (adjust without re-optimizing)
+SENTIMENT_LIVE_MULTIPLIER = 0.6
+TA_LIVE_MULTIPLIER = 1.0
 
 LOG_ROTATION = os.getenv("BOT_LOG_ROTATION", "25 MB")
 LOG_RETENTION = os.getenv("BOT_LOG_RETENTION", "14 days")
@@ -111,3 +128,46 @@ def get_yfinance_symbol(ticker: str) -> str:
         return TICKER_MAP[ticker]["yfinance"]
     except KeyError as exc:
         raise KeyError(f"Unknown competition ticker: {ticker}") from exc
+
+
+def _coerce_reference_time(reference_time: datetime | None = None) -> datetime:
+    if reference_time is None:
+        return datetime.now(UTC)
+    if reference_time.tzinfo is None:
+        return reference_time.replace(tzinfo=UTC)
+    return reference_time.astimezone(UTC)
+
+
+def get_zagreb_time(reference_time: datetime | None = None) -> datetime:
+    return _coerce_reference_time(reference_time).astimezone(TRADING_TIMEZONE)
+
+
+def get_greece_time(reference_time: datetime | None = None) -> datetime:
+    return _coerce_reference_time(reference_time).astimezone(GREECE_TIMEZONE)
+
+
+def is_market_open(ticker: str, reference_time: datetime | None = None) -> bool:
+    if ticker == "BTCUSD":
+        return True
+
+    zagreb_now = get_zagreb_time(reference_time)
+    if zagreb_now.weekday() >= 5:
+        return False
+
+    current_time = zagreb_now.timetz().replace(tzinfo=None)
+    return MARKET_OPEN_TIME <= current_time < MARKET_CLOSE_TIME
+
+
+def get_tradeable_tickers(reference_time: datetime | None = None) -> tuple[str, ...]:
+    return tuple(ticker for ticker in ALL_TICKERS if is_market_open(ticker, reference_time))
+
+
+def get_price_scale_divisor(ticker: str) -> float:
+    return float(PRICE_SCALE_DIVISORS.get(ticker, 1.0))
+
+
+def get_execution_price(ticker: str, market_price: float) -> float:
+    divisor = get_price_scale_divisor(ticker)
+    if divisor <= 0:
+        raise ValueError(f"Invalid price scale divisor for {ticker}: {divisor}")
+    return float(market_price) / divisor

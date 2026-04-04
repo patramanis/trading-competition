@@ -18,6 +18,7 @@ from config.settings import (
     MARKET_DATA_MIN_INTERVAL_SECONDS,
     TOTAL_TICKERS,
     get_yfinance_symbol,
+    is_market_open,
 )
 from data.storage import save_historical
 
@@ -165,7 +166,10 @@ class DataFetcher:
         self._last_request_at[provider] = request_at
         request_window.append(request_at)
 
-    def fetch_live_price(self, ticker: str) -> float:
+    def fetch_live_price(self, ticker: str, allow_closed: bool = False) -> float:
+        if not allow_closed and not is_market_open(ticker):
+            raise ValueError(f"Market is closed for {ticker}")
+
         self._respect_live_rate_limit()
         self._throttle_provider(
             provider="yfinance_live",
@@ -203,16 +207,21 @@ class DataFetcher:
 
         return float(normalized["Close"].iloc[-1])
 
-    def fetch_all_live_prices(self) -> dict[str, float]:
+    def fetch_all_live_prices(self, tickers: list[str] | tuple[str, ...] | None = None, open_only: bool = True) -> dict[str, float]:
         live_prices: dict[str, float] = {}
+        selected_tickers = tuple(tickers) if tickers is not None else ALL_TICKERS
 
-        for index, ticker in enumerate(ALL_TICKERS, start=1):
+        for index, ticker in enumerate(selected_tickers, start=1):
+            if open_only and not is_market_open(ticker):
+                logger.info("Skipping live price fetch for {} because the market is closed", ticker)
+                continue
+
             try:
-                live_prices[ticker] = self.fetch_live_price(ticker)
+                live_prices[ticker] = self.fetch_live_price(ticker, allow_closed=not open_only)
             except Exception as exc:
                 logger.error("Live price fetch failed for {}: {}", ticker, exc.__class__.__name__)
 
-            if index < TOTAL_TICKERS:
+            if index < len(selected_tickers):
                 time.sleep(3)
 
         return live_prices

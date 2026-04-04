@@ -6,7 +6,7 @@ from typing import Any, TypedDict
 from loguru import logger
 import pandas as pd
 
-from config.settings import ALL_TICKERS, TICKER_MAP
+from config.settings import ALL_TICKERS, SENTIMENT_LIVE_MULTIPLIER, TA_LIVE_MULTIPLIER, TICKER_MAP
 
 
 class EnsembleDecision(TypedDict):
@@ -46,6 +46,7 @@ class EnsembleSignalCombiner:
             "correlation_damping": True,
             "max_correlated_positions": 2,
         }
+        self.shorting_allowed = False
 
     @staticmethod
     def _clamp_signal(value: float) -> float:
@@ -60,8 +61,8 @@ class EnsembleSignalCombiner:
         ta_signals: dict[str, float],
         sentiment_signals: dict[str, float],
     ) -> dict[str, float]:
-        ta_weight = float(self.config["ta_weight"])
-        sentiment_weight = float(self.config["sentiment_weight"])
+        ta_weight = float(self.config["ta_weight"]) * TA_LIVE_MULTIPLIER
+        sentiment_weight = float(self.config["sentiment_weight"]) * SENTIMENT_LIVE_MULTIPLIER
         weight_sum = ta_weight + sentiment_weight
         if weight_sum == 0:
             return {ticker: 0.0 for ticker in ALL_TICKERS}
@@ -150,6 +151,9 @@ class EnsembleSignalCombiner:
             elif signal_strength < float(self.config["signal_threshold_sell"]):
                 direction = "short"
             if direction is None:
+                continue
+
+            if direction == "short" and not self.shorting_allowed:
                 continue
 
             if not self.check_correlation_constraint(ticker, simulated_open_positions, corr_matrix):

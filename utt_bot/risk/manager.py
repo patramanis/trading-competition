@@ -126,7 +126,9 @@ class CompetitionRiskManager:
         self.open_positions: list[PositionRecord] = []
         self.trade_history: list[PositionRecord] = []
         self.daily_history: list[DailySummary] = []
+        self.share_inventory: dict[str, dict[str, float | int]] = {}
         self.is_trading_enabled = True
+        self.trading_disabled_reason = ""
         self._previous_day_unrealized = 0.0
         self._notification_last_sent: dict[str, datetime] = {}
         self._notification_window: deque[datetime] = deque()
@@ -290,7 +292,7 @@ class CompetitionRiskManager:
 
     def can_open_trade(self) -> tuple[bool, str]:
         if not self.is_trading_enabled:
-            return False, "Trading disabled"
+            return False, self.trading_disabled_reason or "Trading disabled"
         if len(self.open_positions) >= self.max_open_trades:
             return False, "Max open trades reached"
         if self.daily_pnl <= self.daily_stop_loss:
@@ -311,6 +313,109 @@ class CompetitionRiskManager:
         if trade_size < 50:
             return 0.0
         return float(trade_size)
+
+    def pause_trading(self, reason: str) -> None:
+        self.is_trading_enabled = False
+        self.trading_disabled_reason = reason
+
+    def resume_trading(self) -> None:
+        self.is_trading_enabled = True
+        self.trading_disabled_reason = ""
+
+    def get_monitoring_snapshot(self) -> dict[str, Any]:
+        return {
+            "capital": self.capital,
+            "daily_pnl": self.daily_pnl,
+            "total_pnl": self.total_pnl,
+            "total_points": self.total_points,
+            "active_days": self.active_days,
+            "day_number": self.day_number,
+            "open_positions": len(self.open_positions),
+            "is_trading_enabled": self.is_trading_enabled,
+            "trading_disabled_reason": self.trading_disabled_reason,
+            "share_inventory": dict(self.share_inventory),
+        }
+
+    def record_buy(self, ticker: str, shares: int, price_per_share: float) -> None:
+        if ticker not in self.share_inventory:
+            self.share_inventory[ticker] = {"shares": 0, "avg_entry": 0.0, "total_cost": 0.0}
+
+        inventory = self.share_inventory[ticker]
+        old_cost = float(inventory["total_cost"])
+        new_cost = float(shares) * float(price_per_share)
+        inventory["shares"] = int(inventory["shares"]) + int(shares)
+        inventory["total_cost"] = old_cost + new_cost
+        inventory["avg_entry"] = float(inventory["total_cost"]) / int(inventory["shares"]) if int(inventory["shares"]) > 0 else 0.0
+
+        logger.info(
+            "INVENTORY BUY: {} +{} shares @ ${:.4f} | Total: {} shares @ ${:.4f} avg",
+            ticker,
+            shares,
+            price_per_share,
+            int(inventory["shares"]),
+            float(inventory["avg_entry"]),
+        )
+
+    def record_sell(self, ticker: str, shares: int, price_per_share: float) -> float:
+        owned_shares = self.get_owned_shares(ticker)
+        if owned_shares < shares:
+            logger.error(
+                "INVENTORY ERROR: Cannot sell {} shares of {} — only own {}",
+                shares,
+                ticker,
+                owned_shares,
+            )
+            return 0.0
+
+        inventory = self.share_inventory[ticker]
+        realized_pnl = float(shares) * (float(price_per_share) - float(inventory["avg_entry"]))
+        inventory["shares"] = int(inventory["shares"]) - int(shares)
+        inventory["total_cost"] = int(inventory["shares"]) * float(inventory["avg_entry"])
+
+        if int(inventory["shares"]) == 0:
+            del self.share_inventory[ticker]
+
+        logger.info(
+            "INVENTORY SELL: {} -{} shares @ ${:.4f} | P&L: ${:.2f} | Remaining: {}",
+            ticker,
+            shares,
+            price_per_share,
+            realized_pnl,
+            self.get_owned_shares(ticker),
+        )
+        return realized_pnl
+
+    def get_owned_shares(self, ticker: str) -> int:
+        return int(self.share_inventory.get(ticker, {}).get("shares", 0))
+
+    def can_sell(self, ticker: str, shares: int = 1) -> bool:
+        return self.get_owned_shares(ticker) >= shares
+
+    def get_inventory_value(self, current_prices: dict[str, float]) -> float:
+        total = 0.0
+        for ticker, inventory in self.share_inventory.items():
+            price = current_prices.get(ticker, float(inventory["avg_entry"]))
+            total += int(inventory["shares"]) * float(price)
+        return total
+
+    def get_unrealized_pnl_by_ticker(self, current_prices: dict[str, float]) -> dict[str, float]:
+        pnl: dict[str, float] = {}
+        for ticker, inventory in self.share_inventory.items():
+            price = current_prices.get(ticker, float(inventory["avg_entry"]))
+            pnl[ticker] = int(inventory["shares"]) * (float(price) - float(inventory["avg_entry"]))
+        return pnl
+
+    def calculate_competition_points(self, realized_pnl_today: float, unrealized_pnl: float) -> dict[str, float | int | bool]:
+        total_day_pnl = float(realized_pnl_today) + float(unrealized_pnl)
+        points = self.calculate_points(total_day_pnl)
+        is_active = abs(total_day_pnl) >= ACTIVE_DAY_THRESHOLD
+        return {
+            "total_day_pnl": total_day_pnl,
+            "realized": float(realized_pnl_today),
+            "unrealized": float(unrealized_pnl),
+            "points": int(points),
+            "is_active": is_active,
+        }
 
     def open_position(self, ticker: str, direction: str, size: float, entry_price: float) -> PositionRecord:
         allowed, reason = self.can_open_trade()
@@ -473,6 +578,7 @@ class CompetitionRiskManager:
 
         self.daily_pnl = 0.0
         self.is_trading_enabled = True
+        self.trading_disabled_reason = ""
         self._previous_day_unrealized = unrealized_pnl
         return summary
 
@@ -486,6 +592,7 @@ class CompetitionRiskManager:
             "day_number": self.day_number,
             "open_positions": len(self.open_positions),
             "is_trading_enabled": self.is_trading_enabled,
+            "trading_disabled_reason": self.trading_disabled_reason,
             "remaining_to_target": self.daily_take_profit - self.daily_pnl,
             "distance_to_stop": self.daily_pnl - self.daily_stop_loss,
         }
@@ -510,7 +617,9 @@ class CompetitionRiskManager:
             "open_positions": self.open_positions,
             "trade_history": self.trade_history,
             "daily_history": self.daily_history,
+            "share_inventory": self.share_inventory,
             "is_trading_enabled": self.is_trading_enabled,
+            "trading_disabled_reason": self.trading_disabled_reason,
             "daily_stop_loss": self.daily_stop_loss,
             "daily_take_profit": self.daily_take_profit,
             "per_trade_stop_loss": self.per_trade_stop_loss,
@@ -554,7 +663,9 @@ class CompetitionRiskManager:
         self.open_positions = list(parsed_state["open_positions"])
         self.trade_history = list(parsed_state["trade_history"])
         self.daily_history = list(parsed_state["daily_history"])
+        self.share_inventory = dict(parsed_state.get("share_inventory", {}))
         self.is_trading_enabled = bool(parsed_state["is_trading_enabled"])
+        self.trading_disabled_reason = str(parsed_state.get("trading_disabled_reason", ""))
         self.daily_stop_loss = float(parsed_state["daily_stop_loss"])
         self.daily_take_profit = float(parsed_state["daily_take_profit"])
         self.per_trade_stop_loss = float(parsed_state["per_trade_stop_loss"])

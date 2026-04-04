@@ -1,33 +1,33 @@
 {
-  "rsi_oversold": 32,
-  "rsi_overbought": 69,
+  "rsi_oversold": 29,
+  "rsi_overbought": 74,
   "ta_weights": {
-    "rsi": 0.30367350187690484,
-    "macd": 0.48884345314798433,
-    "bb": 0.07892790438570758,
-    "ema": 0.1285551405894033
+    "rsi": 0.2167886379688079,
+    "macd": 0.394428681479096,
+    "bb": 0.09298774121864782,
+    "ema": 0.29579493933344836
   },
   "ensemble_config": {
-    "ta_weight": 0.32694237798049774,
-    "sentiment_weight": 0.6730576220195023,
-    "signal_threshold_buy": 0.17620706090749716,
-    "signal_threshold_sell": -0.20792201340465455,
+    "ta_weight": 0.3827218464938816,
+    "sentiment_weight": 0.6172781535061184,
+    "signal_threshold_buy": 0.25909887663129383,
+    "signal_threshold_sell": -0.3179761925877662,
     "min_confidence": 0.2,
     "vol_regime_multipliers": {
-      "low_vol": 1.3548077713331284,
-      "normal_vol": 1.1155938668988992,
-      "high_vol": 0.2297748782744523,
-      "extreme_vol": 0.09085882940487039,
+      "low_vol": 1.4474136752138245,
+      "normal_vol": 0.9989499894055425,
+      "high_vol": 0.6609371175115584,
+      "extreme_vol": 0.07212312551297988,
       "unknown": 0.0
     },
     "correlation_damping": true,
     "max_correlated_positions": 2
   },
   "risk": {
-    "daily_stop_loss": -229.83506588568076,
-    "daily_take_profit": 217.08786526696463,
-    "per_trade_stop_loss": -125.40276098737343,
-    "per_trade_take_profit": 285.7569137767875,
-    "max_position_pct": 0.19446114797989159
+    "daily_stop_loss": -313.3224301641801,
+    "daily_take_profit": 255.4563366576581,
+    "per_trade_stop_loss": -53.04153722354414,
+    "per_trade_take_profit": 255.02656467222292,
+    "max_position_pct": 0.19092484123462838
   }
 }
