@@ -34,6 +34,21 @@ class DataFetcher:
         return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume", "Returns"])
 
     @staticmethod
+    def _invert_usdjpy_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
+        """Convert JPY=X (JPY per USD) to USDJPY (USD per JPY) by inverting prices."""
+        if df.empty:
+            return df
+        inverted = df.copy()
+        inverted["Open"] = 1.0 / df["Open"]
+        inverted["Close"] = 1.0 / df["Close"]
+        # High/Low swap because inverting flips the direction
+        inverted["High"] = 1.0 / df["Low"]
+        inverted["Low"] = 1.0 / df["High"]
+        if "Returns" in inverted.columns:
+            inverted["Returns"] = np.log(inverted["Close"] / inverted["Close"].shift(1))
+        return inverted
+
+    @staticmethod
     def _normalize_ohlcv(raw_data: pd.DataFrame) -> pd.DataFrame:
         if raw_data.empty:
             return DataFetcher._empty_price_frame()
@@ -100,13 +115,17 @@ class DataFetcher:
 
         if ticker == "USDJPY":
             logger.info(
-                "USDJPY uses yfinance symbol JPY=X, which is inverted versus the competition quote. "
-                "The raw yfinance series is preserved here and handled later in signal logic."
+                "USDJPY uses yfinance symbol JPY=X — inverting OHLCV to match competition quote convention."
             )
 
         normalized = self._normalize_ohlcv(raw_data)
         if normalized.empty:
             logger.warning("Historical data for {} normalized to an empty frame", ticker)
+            return normalized
+
+        if ticker == "USDJPY":
+            normalized = self._invert_usdjpy_ohlcv(normalized)
+
         return normalized
 
     def fetch_all_historical(self, period: str = "10y", interval: str = "1d") -> dict[str, pd.DataFrame]:
@@ -128,6 +147,47 @@ class DataFetcher:
                 time.sleep(2)
 
         return historical_data
+
+    def fetch_intraday(self, ticker: str, period: str = "5d", interval: str = "1h") -> pd.DataFrame:
+        """Fetch intraday (hourly) data for more responsive TA signals."""
+        self._throttle_provider(
+            provider="yfinance_intraday",
+            min_interval=MARKET_DATA_MIN_INTERVAL_SECONDS,
+            max_requests=MARKET_DATA_MAX_REQUESTS_PER_5M,
+            window_seconds=300,
+        )
+        yf_symbol = get_yfinance_symbol(ticker)
+        logger.info("MARKET REQUEST: intraday {} -> {} [{} {}]", ticker, yf_symbol, period, interval)
+        try:
+            raw_data = yf.download(
+                yf_symbol,
+                period=period,
+                interval=interval,
+                progress=False,
+                auto_adjust=True,
+                threads=False,
+                timeout=20,
+            )
+            if raw_data.empty:
+                return self._empty_price_frame()
+            normalized = self._normalize_ohlcv(raw_data)
+            if normalized.empty:
+                return self._empty_price_frame()
+            if ticker == "USDJPY":
+                normalized = self._invert_usdjpy_ohlcv(normalized)
+            return normalized
+        except Exception as exc:
+            logger.error("Intraday fetch failed for {}: {}", ticker, exc)
+            return self._empty_price_frame()
+
+    def fetch_all_intraday(self) -> dict[str, pd.DataFrame]:
+        """Fetch intraday data for all tickers with rate limiting."""
+        result: dict[str, pd.DataFrame] = {}
+        for ticker in ALL_TICKERS:
+            time.sleep(2)
+            result[ticker] = self.fetch_intraday(ticker)
+            logger.info("Intraday data for {}: {} rows", ticker, len(result[ticker]))
+        return result
 
     def _respect_live_rate_limit(self) -> None:
         elapsed = time.monotonic() - self._last_live_fetch_at
@@ -178,6 +238,7 @@ class DataFetcher:
             window_seconds=300,
         )
         yf_symbol = get_yfinance_symbol(ticker)
+        logger.info("MARKET REQUEST: live_price {} -> {}", ticker, yf_symbol)
 
         raw_data = yf.download(
             yf_symbol,
@@ -204,6 +265,9 @@ class DataFetcher:
         normalized = self._normalize_ohlcv(raw_data)
         if normalized.empty:
             raise ValueError(f"Unable to extract a live price for {ticker}")
+
+        if ticker == "USDJPY":
+            normalized = self._invert_usdjpy_ohlcv(normalized)
 
         return float(normalized["Close"].iloc[-1])
 

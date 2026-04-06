@@ -108,6 +108,7 @@ class PlaywrightBroker:
         page = await self._ensure_page()
 
         base_url = self._require_base_url()
+        logger.info("BROKER REQUEST: check_login -> {}", base_url)
         await self._rate_limit()
         await page.goto(base_url, wait_until="domcontentloaded")
         await self._human_delay(1.0, 2.0)
@@ -231,6 +232,7 @@ class PlaywrightBroker:
 
         try:
             base_url = self._require_base_url()
+            logger.info("BROKER REQUEST: current_price {} -> {}/asset/{}/live", ticker, base_url, ticker)
             await self._rate_limit()
             await page.goto(f"{base_url}/asset/{ticker}/live", wait_until="domcontentloaded")
             await self._human_delay(1.0, 2.0)
@@ -260,6 +262,7 @@ class PlaywrightBroker:
             base_url = self._require_base_url()
             current_url = page.url
             target_url = f"{base_url}/asset/{ticker}/live"
+            logger.info("BROKER REQUEST: position_info {} -> {}", ticker, target_url)
             if f"/asset/{ticker}/live" not in current_url:
                 await page.goto(target_url, wait_until="domcontentloaded")
                 await self._human_delay(1.5, 2.5)
@@ -310,6 +313,7 @@ class PlaywrightBroker:
         timestamp = datetime.now().isoformat()
         try:
             base_url = self._require_base_url()
+            logger.info("BROKER ORDER REQUEST: buy {} x{}", ticker, num_shares)
             await self._rate_limit()
             if not await self.check_login():
                 result = {"success": False, "error": "not_logged_in", "ticker": ticker, "timestamp": timestamp}
@@ -403,6 +407,7 @@ class PlaywrightBroker:
         timestamp = datetime.now().isoformat()
         try:
             base_url = self._require_base_url()
+            logger.info("BROKER ORDER REQUEST: sell {} x{}", ticker, num_shares)
             await self._rate_limit()
             if not await self.check_login():
                 result = {"success": False, "error": "not_logged_in", "ticker": ticker, "timestamp": timestamp}
@@ -511,6 +516,7 @@ class PlaywrightBroker:
 
         try:
             base_url = self._require_base_url()
+            logger.info("BROKER REQUEST: portfolio_summary -> {}/trader/portfolio", base_url)
             await self._rate_limit()
             if not await self.check_login():
                 return {"success": False, "error": "not_logged_in"}
@@ -592,35 +598,3 @@ class PlaywrightBroker:
         self.page = None
         self.is_connected = False
 
-async def _main() -> None:
-    broker = PlaywrightBroker(headless=False)
-    try:
-        await broker.start()
-        logged_in = await broker.check_login()
-        print(f"Logged in: {logged_in}")
-
-        if logged_in:
-            price = await broker.get_current_price("BTCUSD")
-            print(f"BTCUSD price: {price}")
-
-            position = await broker.get_position_info("BTCUSD")
-            print(f"BTCUSD position: {position}")
-
-            portfolio = await broker.get_portfolio_summary()
-            print(f"Portfolio: {portfolio}")
-
-            spy_pos = await broker.get_position_info("SPY")
-            print(f"SPY position: {spy_pos}")
-
-            print("\n=== SMOKE TEST PASSED ===")
-            print("All scraping methods work. DO NOT test buy/sell here.")
-            print("Use main.py --dry-run for full trade simulation.")
-        else:
-            print("Not logged in. Please log in manually in the browser window.")
-            print("The browser data is saved. Re-run after logging in.")
-    finally:
-        await broker.close()
-
-
-if __name__ == "__main__":
-    asyncio.run(_main())

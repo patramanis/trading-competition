@@ -1,33 +1,65 @@
 {
-  "rsi_oversold": 29,
-  "rsi_overbought": 74,
-  "ta_weights": {
-    "rsi": 0.2167886379688079,
-    "macd": 0.394428681479096,
-    "bb": 0.09298774121864782,
-    "ema": 0.29579493933344836
-  },
-  "ensemble_config": {
-    "ta_weight": 0.3827218464938816,
-    "sentiment_weight": 0.6172781535061184,
-    "signal_threshold_buy": 0.25909887663129383,
-    "signal_threshold_sell": -0.3179761925877662,
-    "min_confidence": 0.2,
-    "vol_regime_multipliers": {
-      "low_vol": 1.4474136752138245,
-      "normal_vol": 0.9989499894055425,
-      "high_vol": 0.6609371175115584,
-      "extreme_vol": 0.07212312551297988,
-      "unknown": 0.0
+    "ensemble_config": {
+        "ta_weight": 0.28154723413799326,
+        "sentiment_weight": 0.7184527658620067,
+        "min_confidence": 0.07208869055492623,
+        "ta_live_multiplier": 0.9322562346455577,
+        "sentiment_live_multiplier": 0.8814896095717294,
+        "vol_regime_multipliers": {
+            "low_vol": 1.1686573215116847,
+            "normal_vol": 0.9009261751540618,
+            "high_vol": 0.941429479637041,
+            "extreme_vol": 0.9184524917028611,
+            "unknown": 0.7
+        },
+        "correlation_damping": true,
+        "max_correlated_positions": 5,
+        "inactivity_start_hours": 1.4057091458936113,
+        "inactivity_reduction_per_hour": 0.06486237023518655,
+        "inactivity_max_reduction": 0.6763894475818273,
+        "profile_overrides": {
+            "momentum": {
+                "signal_threshold_buy": 0.20395893820825722,
+                "max_position_pct": 0.3369
+            },
+            "mean_reversion": {
+                "signal_threshold_buy": 0.20237148524532958,
+                "max_position_pct": 0.184
+            },
+            "safe_haven": {
+                "signal_threshold_buy": 0.26055640551606624,
+                "max_position_pct": 0.3979
+            },
+            "broad_market": {
+                "signal_threshold_buy": 0.20305796065270748,
+                "max_position_pct": 0.2576
+            },
+            "tech_stock": {
+                "signal_threshold_buy": 0.23648922608462256,
+                "max_position_pct": 0.0805
+            },
+            "leveraged_bull": {
+                "signal_threshold_buy": 0.1323978381071509,
+                "max_position_pct": 0.1207
+            },
+            "leveraged_bear": {
+                "signal_threshold_buy": 0.25796783054958156,
+                "max_position_pct": 0.2415
+            },
+            "vol_product": {
+                "signal_threshold_buy": 0.18203573295005307,
+                "max_position_pct": 0.1851
+            },
+            "vol_product_inverse": {
+                "signal_threshold_buy": 0.2786216295604051,
+                "max_position_pct": 0.0989
+            }
+        }
     },
-    "correlation_damping": true,
-    "max_correlated_positions": 2
-  },
-  "risk": {
-    "daily_stop_loss": -313.3224301641801,
-    "daily_take_profit": 255.4563366576581,
-    "per_trade_stop_loss": -53.04153722354414,
-    "per_trade_take_profit": 255.02656467222292,
-    "max_position_pct": 0.19092484123462838
-  }
+    "risk": {
+        "daily_stop_loss": -289.3752894292552,
+        "daily_take_profit": 996.9034965217609,
+        "max_position_pct": 0.4025,
+        "max_open_trades": 12
+    }
 }

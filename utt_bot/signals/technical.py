@@ -31,10 +31,11 @@ class TechnicalAnalyzer:
         self.rsi_oversold = rsi_oversold
         self.rsi_overbought = rsi_overbought
         self.weights = weights or {
-            "rsi": 0.25,
+            "rsi": 0.20,
             "macd": 0.25,
-            "bb": 0.25,
-            "ema": 0.25,
+            "bb": 0.20,
+            "ema": 0.20,
+            "stoch": 0.15,
             "adx": 0.15,
         }
 
@@ -169,6 +170,30 @@ class TechnicalAnalyzer:
             return 0.7
         return 1.0
 
+    @staticmethod
+    def _stoch_signal(stoch_k: float, stoch_d: float) -> float:
+        """Stochastic oscillator signal: oversold/overbought with K/D crossover."""
+        if stoch_k < 20:
+            return 1.0 if stoch_k > stoch_d else 0.6
+        if stoch_k > 80:
+            return -1.0 if stoch_k < stoch_d else -0.6
+        # Neutral zone — use K-D difference as a mild directional bias
+        diff = stoch_k - stoch_d
+        return max(-0.5, min(0.5, diff / 20.0))
+
+    @staticmethod
+    def _volume_multiplier(df: pd.DataFrame) -> float:
+        """Volume confirmation: amplify signal when volume is above its 20-period average."""
+        if "Volume" not in df.columns or len(df) < 20:
+            return 1.0
+        vol = df["Volume"]
+        avg_vol = vol.iloc[-20:].mean()
+        if avg_vol <= 0 or pd.isna(avg_vol):
+            return 1.0
+        ratio = float(vol.iloc[-1]) / avg_vol
+        # Clamp between 0.7 (low volume dampening) and 1.3 (high volume boost)
+        return max(0.7, min(1.3, 0.7 + 0.6 * (ratio - 0.5)))
+
     def compute_signal(self, df: pd.DataFrame) -> float:
         required_columns = [
             "Close",
@@ -180,6 +205,8 @@ class TechnicalAnalyzer:
             "EMA_9",
             "EMA_21",
             "ADX_14",
+            "STOCH_K",
+            "STOCH_D",
         ]
 
         if len(df) < 2 or any(column not in df.columns for column in required_columns):
@@ -200,6 +227,8 @@ class TechnicalAnalyzer:
             previous["EMA_9"],
             previous["EMA_21"],
             latest["ADX_14"],
+            latest.get("STOCH_K", float("nan")),
+            latest.get("STOCH_D", float("nan")),
         ]
 
         if pd.isna(pd.Series(values_to_check)).any():
@@ -221,19 +250,25 @@ class TechnicalAnalyzer:
             float(previous["EMA_9"] - previous["EMA_21"]),
         )
         adx_multiplier = self._adx_multiplier(float(latest["ADX_14"]))
+        stoch_component = self._stoch_signal(
+            float(latest["STOCH_K"]),
+            float(latest["STOCH_D"]),
+        )
 
-        directional_weight_sum = sum(self.weights.get(key, 0.0) for key in ("rsi", "macd", "bb", "ema"))
+        directional_weight_sum = sum(self.weights.get(key, 0.0) for key in ("rsi", "macd", "bb", "ema", "stoch"))
         if directional_weight_sum == 0:
             return 0.0
 
         weighted_sum = (
-            (rsi_component * self.weights["rsi"])
-            + (macd_component * self.weights["macd"])
-            + (bb_component * self.weights["bb"])
-            + (ema_component * self.weights["ema"])
+            (rsi_component * self.weights.get("rsi", 0.0))
+            + (macd_component * self.weights.get("macd", 0.0))
+            + (bb_component * self.weights.get("bb", 0.0))
+            + (ema_component * self.weights.get("ema", 0.0))
+            + (stoch_component * self.weights.get("stoch", 0.0))
         ) / directional_weight_sum
 
-        return self._clamp_signal(weighted_sum * adx_multiplier)
+        vol_multiplier = self._volume_multiplier(df)
+        return self._clamp_signal(weighted_sum * adx_multiplier * vol_multiplier)
 
     def get_signal(self, ticker: str, df: pd.DataFrame) -> TechnicalSignal:
         indicator_df = df if "RSI_14" in df.columns else self.compute_indicators(df)
@@ -263,8 +298,22 @@ class TechnicalAnalyzer:
         logger.info("TA Signal for {}: {:.3f} (RSI={:.1f}, ADX={:.1f})", ticker, signal, rsi, adx)
         return payload
 
+    def get_signal_for_profile(self, ticker: str, df: pd.DataFrame) -> TechnicalSignal:
+        """Get signal using the ticker's strategy profile parameters."""
+        from config.settings import STRATEGY_PROFILES, TICKER_MAP
+
+        profile_name = str(TICKER_MAP.get(ticker, {}).get("strategy_profile", "broad_market"))
+        profile = STRATEGY_PROFILES.get(profile_name, STRATEGY_PROFILES["broad_market"])
+
+        profile_analyzer = TechnicalAnalyzer(
+            rsi_oversold=float(profile["rsi_oversold"]),
+            rsi_overbought=float(profile["rsi_overbought"]),
+            weights=profile["ta_weights"] if isinstance(profile.get("ta_weights"), dict) else None,
+        )
+        return profile_analyzer.get_signal(ticker, df)
+
     def get_all_signals(self, data: dict[str, pd.DataFrame]) -> dict[str, TechnicalSignal]:
-        return {ticker: self.get_signal(ticker, df) for ticker, df in data.items()}
+        return {ticker: self.get_signal_for_profile(ticker, df) for ticker, df in data.items()}
 
 
 def generate_technical_signal(price_data: pd.DataFrame) -> pd.Series:
@@ -281,19 +330,3 @@ def generate_technical_signal(price_data: pd.DataFrame) -> pd.Series:
         signals.append(signal)
 
     return pd.Series(signals, index=indicator_df.index, dtype=float)
-
-
-if __name__ == "__main__":
-    analyzer = TechnicalAnalyzer()
-    spy_data = load_historical("SPY", HISTORICAL_DATA_DIR)
-    spy_indicators = analyzer.compute_indicators(spy_data)
-
-    print("Last 5 SPY technical signals:")
-    for row_number in range(max(len(spy_indicators) - 5, 0), len(spy_indicators)):
-        window = spy_indicators.iloc[: row_number + 1]
-        signal_data = analyzer.get_signal("SPY", window)
-        print(
-            f"{signal_data['timestamp']:%Y-%m-%d} | signal={signal_data['signal']:.3f} "
-            f"| rsi={signal_data['rsi']:.1f} | macd_hist={signal_data['macd_hist']:.4f} "
-            f"| adx={signal_data['adx']:.1f} | atr={signal_data['atr']:.4f}"
-        )

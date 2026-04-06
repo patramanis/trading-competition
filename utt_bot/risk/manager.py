@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -116,6 +116,8 @@ class CompetitionRiskManager:
         per_trade_stop_loss: float | None = None,
         per_trade_take_profit: float | None = None,
         max_position_pct: float | None = None,
+        max_open_trades: int | None = None,
+        notifications_enabled: bool = True,
     ) -> None:
         self.capital = float(initial_capital)
         self.daily_pnl = 0.0
@@ -137,7 +139,8 @@ class CompetitionRiskManager:
         self.per_trade_stop_loss = float(PER_TRADE_STOP_LOSS if per_trade_stop_loss is None else per_trade_stop_loss)
         self.per_trade_take_profit = float(PER_TRADE_TAKE_PROFIT if per_trade_take_profit is None else per_trade_take_profit)
         self.max_position_pct = float(MAX_POSITION_PCT if max_position_pct is None else max_position_pct)
-        self.max_open_trades = 3
+        self.max_open_trades = max(1, int(5 if max_open_trades is None else max_open_trades))
+        self.notifications_enabled = bool(notifications_enabled)
 
     @staticmethod
     def _interpolate(x0: float, y0: float, x1: float, y1: float, x: float) -> float:
@@ -196,7 +199,7 @@ class CompetitionRiskManager:
         if not path.exists() or path.stat().st_size < MAX_LOCAL_LOG_BYTES:
             return
 
-        archive_path = path.with_name(f"{path.stem}_{datetime.now().strftime('%Y%m%d_%H%M%S')}{path.suffix}")
+        archive_path = path.with_name(f"{path.stem}_{datetime.now(tz=timezone.utc).strftime('%Y%m%d_%H%M%S')}{path.suffix}")
         path.replace(archive_path)
         archived_logs = sorted(
             path.parent.glob(f"{path.stem}_*{path.suffix}"),
@@ -235,9 +238,12 @@ class CompetitionRiskManager:
         return Fernet(cls._resolve_state_key())
 
     def send_notification(self, message: str, level: str = "info") -> None:
+        if not self.notifications_enabled:
+            return
+
         sanitized_message = self._sanitize_message(message)
         level_upper = level.upper()
-        now = datetime.now()
+        now = datetime.now(tz=timezone.utc)
         fingerprint = hashlib.sha256(f"{level_upper}:{sanitized_message}".encode("utf-8")).hexdigest()
         last_sent = self._notification_last_sent.get(fingerprint)
         if last_sent is not None and (now - last_sent).total_seconds() < NOTIFICATION_COOLDOWN_SECONDS:
@@ -310,7 +316,7 @@ class CompetitionRiskManager:
         max_single_trade = self.capital * self.max_position_pct
         remaining_allocatable = self.capital - self._allocated_capital(self.open_positions)
         trade_size = min(float(garch_position_size), max_single_trade, remaining_allocatable)
-        if trade_size < 50:
+        if trade_size < 10:
             return 0.0
         return float(trade_size)
 
@@ -417,7 +423,15 @@ class CompetitionRiskManager:
             "is_active": is_active,
         }
 
-    def open_position(self, ticker: str, direction: str, size: float, entry_price: float) -> PositionRecord:
+    def open_position(
+        self,
+        ticker: str,
+        direction: str,
+        size: float,
+        entry_price: float,
+        stop_loss_pct: float | None = None,
+        take_profit_pct: float | None = None,
+    ) -> PositionRecord:
         allowed, reason = self.can_open_trade()
         if not allowed:
             raise ValueError(f"Cannot open trade: {reason}")
@@ -428,14 +442,21 @@ class CompetitionRiskManager:
         if entry_price <= 0:
             raise ValueError("Entry price must be positive")
 
-        stop_move = self.per_trade_stop_loss / size
-        take_profit_move = self.per_trade_take_profit / size
-        if direction == "long":
-            stop_loss_price = entry_price * (1 + stop_move)
-            take_profit_price = entry_price * (1 + take_profit_move)
+        if stop_loss_pct is not None:
+            stop_loss_price = entry_price * (1 + stop_loss_pct) if direction == "long" else entry_price * (1 - stop_loss_pct)
         else:
-            stop_loss_price = entry_price * (1 - stop_move)
-            take_profit_price = entry_price * (1 - take_profit_move)
+            stop_move = self.per_trade_stop_loss / size
+            stop_loss_price = entry_price * (1 + stop_move) if direction == "long" else entry_price * (1 - stop_move)
+
+        if take_profit_pct is not None:
+            take_profit_price = (
+                entry_price * (1 + take_profit_pct) if direction == "long" else entry_price * (1 - take_profit_pct)
+            )
+        else:
+            take_profit_move = self.per_trade_take_profit / size
+            take_profit_price = (
+                entry_price * (1 + take_profit_move) if direction == "long" else entry_price * (1 - take_profit_move)
+            )
 
         position: PositionRecord = {
             "id": str(uuid4()),
@@ -444,7 +465,7 @@ class CompetitionRiskManager:
             "size": float(size),
             "entry_price": float(entry_price),
             "current_price": float(entry_price),
-            "entry_time": datetime.now(),
+            "entry_time": datetime.now(tz=timezone.utc),
             "stop_loss_price": float(stop_loss_price),
             "take_profit_price": float(take_profit_price),
             "status": "open",
@@ -461,7 +482,7 @@ class CompetitionRiskManager:
         pnl = self._position_pnl(matching_position, float(exit_price))
         closed_position = dict(matching_position)
         closed_position["exit_price"] = float(exit_price)
-        closed_position["exit_time"] = datetime.now()
+        closed_position["exit_time"] = datetime.now(tz=timezone.utc)
         closed_position["current_price"] = float(exit_price)
         closed_position["pnl"] = float(pnl)
         closed_position["reason"] = reason
@@ -543,10 +564,8 @@ class CompetitionRiskManager:
             current_price = float(position.get("current_price", position["entry_price"]))
             unrealized_pnl += self._position_pnl(position, current_price)
 
-        # Note: total_day_pnl uses total outstanding unrealized P&L (from entry).
-        # If competition uses daily CHANGE in unrealized, uncomment the next line:
-        # total_day_pnl = self.daily_pnl + (unrealized_pnl - self._previous_day_unrealized)
-        total_day_pnl = self.daily_pnl + unrealized_pnl
+        # Use daily CHANGE in unrealized (not total outstanding) for correct scoring.
+        total_day_pnl = self.daily_pnl + (unrealized_pnl - self._previous_day_unrealized)
         is_active = abs(total_day_pnl) >= ACTIVE_DAY_THRESHOLD
         points = self.calculate_points(total_day_pnl)
         if is_active:
@@ -556,7 +575,7 @@ class CompetitionRiskManager:
 
         summary: DailySummary = {
             "day_number": self.day_number,
-            "date": datetime.now(),
+            "date": datetime.now(tz=timezone.utc),
             "realized_pnl": float(self.daily_pnl),
             "unrealized_pnl": float(unrealized_pnl),
             "total_day_pnl": float(total_day_pnl),
@@ -671,7 +690,7 @@ class CompetitionRiskManager:
         self.per_trade_stop_loss = float(parsed_state["per_trade_stop_loss"])
         self.per_trade_take_profit = float(parsed_state["per_trade_take_profit"])
         self.max_position_pct = float(parsed_state["max_position_pct"])
-        self.max_open_trades = int(parsed_state["max_open_trades"])
+        self.max_open_trades = max(1, int(parsed_state.get("max_open_trades", self.max_open_trades)))
 
 
 if __name__ == "__main__":

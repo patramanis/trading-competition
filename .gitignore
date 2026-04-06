@@ -158,8 +158,13 @@ utt_bot/notifications.log
 utt_bot/sentiment_mem_stdout.txt
 utt_bot/sentiment_mem_stderr.txt
 utt_bot/optimization/study.pkl
+utt_bot/optimization/study.sqlite3
 utt_bot/optimization/validation_results.json
 utt_bot/optimization/optimization_report.txt
+utt_bot/optimization/optimization_progress.json
+utt_bot/optimization/best_params_checkpoint.json
+utt_bot/optimization/deployment_estimate.json
+utt_bot/config/optimized_params_*.json
 
 # Spyder project settings
 .spyderproject

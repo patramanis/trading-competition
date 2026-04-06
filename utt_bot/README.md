@@ -33,3 +33,39 @@ Run commands from the `utt_bot/` directory.
 - If a ticker returns empty data, the fetcher logs the failure and keeps the pipeline moving.
 - The sentiment module uses `ProsusAI/finbert` from Hugging Face and downloads the model locally on first use.
 - Live browser execution requires `BOT_BROKER_BASE_URL` in the local environment. The repository intentionally does not store the real provider URL.
+
+## Live Operations
+
+Recommended live flow from `utt_bot/`:
+
+```powershell
+.\.venv\Scripts\python.exe monitoring\verify_deployment.py
+.\.venv\Scripts\python.exe monitoring\controlled_live_test.py --ticker BTCUSD
+.\.venv\Scripts\python.exe monitoring\live_supervisor.py --headless
+```
+
+Use the controlled round-trip test only when you explicitly want to place a tiny real order for validation:
+
+```powershell
+.\.venv\Scripts\python.exe monitoring\controlled_live_test.py --ticker BTCUSD --round-trip
+```
+
+## Reports
+
+The live bot writes the following operational reports under `state/`:
+
+- `dashboard.md`: quick operational dashboard.
+- `performance_report.md`: human-readable live performance report with points and P&L.
+- `performance_snapshot.json`: machine-readable performance snapshot.
+- `bot_status.json`: latest health status and checks.
+- `gemini_report.txt`: narrative status summary.
+- `live_supervisor_status.json`: current supervised-live launcher state, restart info, and startup gate status.
+
+## Contingencies
+
+- Startup deployment verification blocks live launch if core dependencies or broker scraping fail.
+- Startup reconciliation clears stale internal state if the platform portfolio is empty.
+- Portfolio mismatches pause the bot instead of letting it trade with inconsistent holdings.
+- Consecutive runtime errors trigger watchdog pause logic and health re-checks.
+- The live supervisor can restart the bot with bounded backoff if the process exits unexpectedly.
+- Scheduler jobs use coalescing and misfire grace windows to reduce missed-cycle damage after transient blockers.

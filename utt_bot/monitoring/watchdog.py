@@ -11,6 +11,7 @@ from loguru import logger
 
 from config.settings import COMPETITION_DAYS, MIN_ACTIVE_DAYS, PROJECT_ROOT, SENTIMENT_LIVE_MULTIPLIER
 from monitoring.dashboard import build_dashboard_markdown
+from monitoring.reporting import build_performance_payload, write_performance_reports
 
 STATUS_FILE = PROJECT_ROOT / "state" / "bot_status.json"
 ERROR_LOG = PROJECT_ROOT / "state" / "error_history.json"
@@ -31,6 +32,7 @@ class Watchdog:
         self.pause_reason = ""
         self.last_successful_cycle: datetime | None = None
         self.last_health_check: datetime | None = None
+        self.last_status: dict[str, Any] | None = None
         self._load_error_history()
 
     def _load_error_history(self) -> None:
@@ -155,9 +157,11 @@ class Watchdog:
             status["warnings"].append(f"Data feed error: {exc}")
 
         try:
-            test_scores = self.sentiment.get_sentiment_scores()
-            sentiment_ok = isinstance(test_scores, dict) and len(test_scores) > 0
+            probe = self.sentiment.analyze_headline("Market conditions stable and liquidity normal")
+            sentiment_ok = isinstance(probe, dict) and "sentiment" in probe and "confidence" in probe
             status["checks"]["sentiment_model"] = sentiment_ok
+            if hasattr(self.sentiment, "get_cache_status"):
+                status["checks"]["sentiment_cache"] = self.sentiment.get_cache_status()
             if not sentiment_ok:
                 status["warnings"].append("Sentiment model returned no scores")
         except Exception as exc:
@@ -229,8 +233,10 @@ class Watchdog:
         elif status["warnings"] and status["overall"] == "OK":
             status["overall"] = "WARNING"
 
+        self.last_status = status
         self._save_status(status)
         self._update_dashboard(status, prices)
+        self._update_performance_reports(status, prices, context="health_check")
 
         logger.info(
             "HEALTH CHECK: {} | Capital=${:.0f} | Points={} | Active={}/{} | Errors={}",
@@ -261,7 +267,63 @@ class Watchdog:
         DASHBOARD_FILE.parent.mkdir(parents=True, exist_ok=True)
         DASHBOARD_FILE.write_text(markdown, encoding="utf-8")
 
+    def _build_snapshot_status(self) -> dict[str, Any]:
+        base_status = dict(self.last_status or {})
+        base_status.setdefault("timestamp", datetime.now().isoformat())
+        base_status.setdefault("checks", {})
+        base_status.setdefault("warnings", [])
+        base_status.setdefault("errors", [])
+
+        if self.is_paused:
+            base_status["overall"] = "PAUSED"
+            if f"Bot is paused: {self.pause_reason}" not in base_status["errors"]:
+                base_status["errors"].append(f"Bot is paused: {self.pause_reason}")
+        elif self.consecutive_errors > 0:
+            base_status.setdefault("overall", "WARNING")
+            if base_status["overall"] == "OK":
+                base_status["overall"] = "WARNING"
+        else:
+            base_status.setdefault("overall", "RUNNING")
+
+        base_status["checks"]["consecutive_errors"] = self.consecutive_errors
+        base_status["checks"]["is_paused"] = self.is_paused
+        base_status["checks"]["trade_verifications"] = len(self.trade_log)
+        base_status["checks"]["risk_manager"] = self._build_risk_snapshot()
+        return base_status
+
+    def _update_performance_reports(
+        self,
+        status: dict[str, Any] | None,
+        prices: dict[str, float] | None,
+        context: str,
+    ) -> None:
+        payload = build_performance_payload(
+            risk_manager=self.risk_manager,
+            status=status,
+            prices=prices,
+            consecutive_errors=self.consecutive_errors,
+            is_paused=self.is_paused,
+            pause_reason=self.pause_reason,
+            trade_verifications=self.trade_log,
+            error_history=self.error_history,
+            last_successful_cycle=self.last_successful_cycle,
+            context=context,
+        )
+        write_performance_reports(payload)
+
+    def refresh_reports(self, prices: dict[str, float] | None = None, context: str = "snapshot") -> None:
+        status = self._build_snapshot_status()
+        self.last_status = status
+        self._save_status(status)
+        self._update_dashboard(status, prices)
+        self._update_performance_reports(status, prices, context=context)
+
     def generate_gemini_report(self) -> str:
+        context = self._build_report_context()
+        ai_analysis = self._query_gemini(context)
+        return f"{context}\n\n--- AI ANALYSIS ---\n{ai_analysis}"
+
+    def _build_report_context(self) -> str:
         rm = self.risk_manager
         inventory = getattr(rm, "share_inventory", {})
         cutoff = datetime.now() - timedelta(hours=2)
@@ -305,15 +367,36 @@ class Watchdog:
             for error in recent_errors[-5:]:
                 report += f"  [{error['component']}] {error['type']}: {str(error['details'])[:80]}\n"
 
-        report += (
-            "\nQUESTIONS FOR REVIEW:\n"
-            "1. Is the capital trajectory safe? Any risk of hitting the -$500/day penalty zone?\n"
-            f"2. Are active days accumulating fast enough to reach {MIN_ACTIVE_DAYS}?\n"
-            "3. Any error patterns that suggest a systemic problem?\n"
-            f"4. Should I adjust the sentiment_live_multiplier? (currently {SENTIMENT_LIVE_MULTIPLIER})\n"
-            "5. Any obvious strategy adjustments given current market conditions?\n"
-        )
         return report
+
+    @staticmethod
+    def _query_gemini(context: str) -> str:
+        import os
+
+        api_key = os.getenv("GEMINI_API_KEY", "")
+        if not api_key:
+            return "(Gemini API key not configured — set GEMINI_API_KEY in .env)"
+
+        try:
+            import google.generativeai as genai
+
+            genai.configure(api_key=api_key)
+            model = genai.GenerativeModel("gemini-2.0-flash")
+            prompt = (
+                "You are a quantitative trading advisor reviewing an automated bot's status. "
+                "Analyze the following report and provide: "
+                "1) Risk assessment (is capital trajectory safe?), "
+                "2) Active-days pace check, "
+                "3) Error pattern diagnosis, "
+                "4) Specific actionable strategy adjustments. "
+                "Be concise and data-driven.\n\n"
+                f"{context}"
+            )
+            response = model.generate_content(prompt)
+            return response.text or "(Empty Gemini response)"
+        except Exception as exc:
+            logger.error("Gemini API call failed: {}", exc)
+            return f"(Gemini API error: {exc})"
 
 
 async def _run_manual_health_check(config_path: str, dry_run: bool, headless: bool) -> None:

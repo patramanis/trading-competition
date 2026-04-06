@@ -39,7 +39,7 @@ from monitoring.watchdog import Watchdog
 from risk.garch_model import GARCHRiskModel
 from risk.manager import CompetitionRiskManager
 from signals.ensemble import EnsembleSignalCombiner
-from signals.sentiment import SentimentAnalyzer
+from signals.sentiment import RSS_FEEDS, SentimentAnalyzer
 from signals.technical import TechnicalAnalyzer
 
 
@@ -148,6 +148,7 @@ class TradingBot:
             per_trade_stop_loss=float(risk_params.get("per_trade_stop_loss", -100)),
             per_trade_take_profit=float(risk_params.get("per_trade_take_profit", 150)),
             max_position_pct=float(risk_params.get("max_position_pct", 0.15)),
+            max_open_trades=int(risk_params.get("max_open_trades", 5)),
         )
         self.ensemble = EnsembleSignalCombiner(config=ensemble_config if isinstance(ensemble_config, dict) else None)
         self.broker: PlaywrightBroker | MockBroker = PlaywrightBroker(headless=True)
@@ -216,6 +217,9 @@ class TradingBot:
         self.watchdog.broker = self.broker
         self.watchdog.data_fetcher = self.data_fetcher
         self.watchdog.sentiment = self.sentiment
+
+    def refresh_reporting(self, context: str) -> None:
+        self.watchdog.refresh_reports(getattr(self, "_last_prices", None), context=context)
 
     def _prune_external_failures(self, reference_time: datetime | None = None) -> None:
         now = reference_time or datetime.now(UTC)
@@ -363,6 +367,41 @@ class TradingBot:
         ta_payload = self.ta.get_all_signals(self.historical_data)
         return {ticker: float(signal_data.get("signal", 0.0)) for ticker, signal_data in ta_payload.items()}
 
+    def _prepare_ta_signal_map_from(self, data: dict[str, pd.DataFrame]) -> dict[str, float]:
+        ta_payload = self.ta.get_all_signals(data)
+        return {ticker: float(signal_data.get("signal", 0.0)) for ticker, signal_data in ta_payload.items()}
+
+    def _get_last_known_market_price(self, ticker: str) -> float | None:
+        history = self.historical_data.get(ticker)
+        if history is None or history.empty or "Close" not in history.columns:
+            return None
+
+        try:
+            market_price = float(history["Close"].iloc[-1])
+        except (TypeError, ValueError, IndexError):
+            return None
+
+        return market_price if market_price > 0 else None
+
+    def _get_execution_price_with_fallback(self, ticker: str, execution_prices: dict[str, float]) -> float | None:
+        current_price = execution_prices.get(ticker)
+        if current_price is not None and float(current_price) > 0:
+            return float(current_price)
+
+        market_price = self._get_last_known_market_price(ticker)
+        if market_price is None:
+            return None
+
+        execution_price = get_execution_price(ticker, market_price)
+        execution_prices[ticker] = execution_price
+        logger.info(
+            "Using last known price for {} (market may be closed): market=${:.2f} execution=${:.2f}",
+            ticker,
+            market_price,
+            execution_price,
+        )
+        return execution_price
+
     def _prepare_garch_forecasts(self) -> dict[str, dict[str, Any]]:
         forecasts = self.garch.get_all_forecasts(self.historical_data)
         enriched: dict[str, dict[str, Any]] = {}
@@ -370,6 +409,46 @@ class TradingBot:
             sizing = self.garch.calculate_position_size(ticker, self.risk_manager.capital)
             enriched[ticker] = {**forecast, **sizing}
         return enriched
+
+    def _log_entry_diagnostics(
+        self,
+        diagnostics: list[dict[str, Any]],
+        execution_prices: dict[str, float],
+    ) -> None:
+        open_tickers = self._open_position_tickers()
+        for diagnostic in diagnostics:
+            ticker = str(diagnostic["ticker"])
+            current_price = execution_prices.get(ticker)
+            shares = int(float(diagnostic["size_dollars"]) / current_price) if current_price not in (None, 0) else 0
+            reason = str(diagnostic["reason"])
+
+            if reason == "decision_candidate":
+                market_type = str(TICKER_MAP.get(ticker, {}).get("market_hours", "unknown"))
+                if ticker in open_tickers:
+                    reason = "already_open"
+                elif not is_market_open(ticker) and market_type != "24/7":
+                    reason = "market_closed"
+                elif current_price is None or current_price <= 0:
+                    reason = "no_execution_price"
+                elif shares < 1:
+                    reason = f"lt_1_share(size=${float(diagnostic['size_dollars']):.0f},price=${float(current_price):.2f})"
+
+            logger.info(
+                "SIGNAL {} | open={} | profile={} | ta={:.3f} | sent={:.3f} | combined={:.3f} | final={:.3f} | threshold={:.3f} | min_conf={:.3f} | regime={} | size=${:.0f} | shares={} | {}",
+                ticker,
+                is_market_open(ticker),
+                str(diagnostic["strategy_profile"]),
+                float(diagnostic["ta_component"]),
+                float(diagnostic["sentiment_component"]),
+                float(diagnostic["combined_signal"]),
+                float(diagnostic["signal_strength"]),
+                float(diagnostic["buy_threshold"]),
+                float(diagnostic["min_confidence"]),
+                str(diagnostic["vol_regime"]),
+                float(diagnostic["size_dollars"]),
+                shares,
+                reason,
+            )
 
     async def _human_delay(self, min_sec: float = 1.0, max_sec: float = 2.0) -> None:
         await asyncio.sleep(random.uniform(min_sec, max_sec))
@@ -410,6 +489,17 @@ class TradingBot:
             int(status["day_number"]),
             int(status["total_points"]),
         )
+        self.refresh_reporting("initialize")
+
+        # Reconcile internal state with platform portfolio on startup
+        logger.info("Running startup portfolio reconciliation...")
+        await self.reconcile_state_with_broker(context="startup_reconcile")
+
+    async def reconcile_state_with_broker(self, context: str = "startup_reconcile") -> dict[str, Any]:
+        summary = await self.verify_portfolio(context=context)
+        self._save_state()
+        self.refresh_reporting(context)
+        return summary
 
     async def run_single_live_test(self, forced_ticker: str | None = None) -> dict[str, Any]:
         await self.initialize()
@@ -515,16 +605,22 @@ class TradingBot:
 
                 try:
                     tradeable_tickers = get_tradeable_tickers()
+                    logger.info(
+                        "REQUEST PLAN: tradeable_tickers={} | live_prices={} | intraday={} | rss_feeds={}",
+                        list(tradeable_tickers),
+                        len(tradeable_tickers),
+                        len(tradeable_tickers),
+                        len(RSS_FEEDS),
+                    )
                     if not tradeable_tickers:
                         logger.info(
-                            "All non-BTC markets are closed. Current time Greece={} | Zagreb={}",
+                            "No tickers are currently estimated open. Continuing with cached prices only. Greece={} | Zagreb={}",
                             get_greece_time().strftime("%Y-%m-%d %H:%M:%S %Z"),
                             get_zagreb_time().strftime("%Y-%m-%d %H:%M:%S %Z"),
                         )
-                        self._save_state()
-                        return
-
-                    prices = self.data_fetcher.fetch_all_live_prices(tickers=tradeable_tickers)
+                        prices: dict[str, float] = {}
+                    else:
+                        prices = self.data_fetcher.fetch_all_live_prices(tickers=tradeable_tickers)
                     self._record_external_success("market_data.fetch_all_live_prices")
                 except Exception as exc:
                     self._record_external_failure("market_data.fetch_all_live_prices", exc.__class__.__name__)
@@ -545,8 +641,9 @@ class TradingBot:
                         return
 
                     ticker = str(stop.get("ticker", ""))
-                    if not is_market_open(ticker):
-                        logger.info("Skipping stop execution for {} because the market is closed", ticker)
+                    market_type = str(TICKER_MAP.get(ticker, {}).get("market_hours", "unknown"))
+                    if not is_market_open(ticker) and market_type != "24/7":
+                        logger.info("Skipping stop execution for {} - market likely closed ({})", ticker, market_type)
                         continue
                     owned = self.risk_manager.get_owned_shares(ticker)
                     if owned <= 0:
@@ -580,7 +677,29 @@ class TradingBot:
                             self._save_state()
                             return
 
-                ta_signals = self._prepare_ta_signal_map()
+                try:
+                    intraday_data: dict[str, pd.DataFrame] = {}
+                    for index, ticker in enumerate(tradeable_tickers):
+                        intra = self.data_fetcher.fetch_intraday(ticker, period="5d", interval="1h")
+                        if not intra.empty:
+                            intraday_data[ticker] = intra
+                        if index < len(tradeable_tickers) - 1:
+                            await asyncio.sleep(1)
+
+                    ta_input: dict[str, pd.DataFrame] = {}
+                    for ticker in TICKER_MAP:
+                        if ticker in intraday_data and len(intraday_data[ticker]) >= 30:
+                            ta_input[ticker] = intraday_data[ticker]
+                        elif ticker in self.historical_data:
+                            ta_input[ticker] = self.historical_data[ticker]
+                        else:
+                            ta_input[ticker] = pd.DataFrame()
+
+                    ta_signals = self._prepare_ta_signal_map_from(ta_input)
+                except Exception as exc:
+                    logger.error("Intraday fetch failed, using daily data: {}", exc)
+                    ta_signals = self._prepare_ta_signal_map()
+
                 if not self._allow_outbound_requests("sentiment_fetch"):
                     self._save_state()
                     return
@@ -606,8 +725,9 @@ class TradingBot:
                         return
 
                     ticker = str(exit_decision["ticker"])
-                    if not is_market_open(ticker):
-                        logger.info("Skipping exit execution for {} because the market is closed", ticker)
+                    market_type = str(TICKER_MAP.get(ticker, {}).get("market_hours", "unknown"))
+                    if not is_market_open(ticker) and market_type != "24/7":
+                        logger.info("Skipping exit execution for {} - market likely closed ({})", ticker, market_type)
                         continue
                     owned = self.risk_manager.get_owned_shares(ticker)
                     if owned <= 0:
@@ -621,9 +741,14 @@ class TradingBot:
                         self._save_state()
                         return
 
-                    if result.get("success") and ticker in execution_prices:
+                    if result.get("success"):
                         self._record_external_success("broker.execute_sell")
-                        sell_price = float(execution_prices.get(ticker, 0.0))
+                        sell_price = self._get_execution_price_with_fallback(ticker, execution_prices)
+                        if sell_price is None:
+                            sell_price = float(result.get("avg_entry", 0.0) or 0.0)
+                        if sell_price <= 0:
+                            logger.warning("No exit price available for {}, skipping P&L update", ticker)
+                            continue
                         realized_pnl = self.risk_manager.record_sell(ticker, owned, sell_price)
                         matching_positions = [position for position in self.risk_manager.open_positions if str(position.get("ticker", "")) == ticker]
                         for position in matching_positions:
@@ -643,38 +768,34 @@ class TradingBot:
                             self._save_state()
                             return
 
-                decisions = self.ensemble.generate_decisions(
+                decisions, entry_diagnostics = self.ensemble.generate_decisions_with_diagnostics(
                     ta_signals=ta_signals,
                     sentiment_signals=sentiment_signals,
                     garch_forecasts=garch_forecasts,
                     risk_manager=self.risk_manager,
                     corr_matrix=corr_matrix,
+                    current_time=datetime.now(tz=UTC),
                 )
-
-                if not decisions:
-                    for ticker in list(ta_signals.keys())[:4]:
-                        ta_val = ta_signals.get(ticker, 0.0)
-                        sent_val = sentiment_signals.get(ticker, 0.0)
-                        regime = garch_forecasts.get(ticker, {}).get("regime", "unknown")
-                        pos_size = garch_forecasts.get(ticker, {}).get("position_dollars", 0.0)
-                        logger.debug(
-                            "NO-DECISION: {} | TA={:.3f} | Sent={:.3f} | Regime={} | Size=${:.0f}",
-                            ticker,
-                            ta_val,
-                            sent_val,
-                            regime,
-                            pos_size,
-                        )
+                self._log_entry_diagnostics(entry_diagnostics, execution_prices)
 
                 open_tickers = self._open_position_tickers()
                 for decision in decisions:
                     ticker = str(decision["ticker"])
+                    direction = str(decision.get("direction", "long"))
+
+                    # Platform only supports buy/sell, not short selling.
+                    # Short exposure is achieved via inverse ETFs (SQQQ, SPXU, SCO).
+                    if direction != "long":
+                        logger.info("Skipping {} — short signal ignored (use inverse ETFs)", ticker)
+                        continue
+
                     if ticker in open_tickers:
                         logger.info("Skipping {} because a position is already open", ticker)
                         continue
 
-                    if not is_market_open(ticker):
-                        logger.info("Skipping {} because the market is closed", ticker)
+                    market_type = str(TICKER_MAP.get(ticker, {}).get("market_hours", "unknown"))
+                    if not is_market_open(ticker) and market_type != "24/7":
+                        logger.info("Skipping {} - market likely closed ({})", ticker, market_type)
                         continue
 
                     can_trade, reason = self.risk_manager.can_open_trade()
@@ -682,11 +803,11 @@ class TradingBot:
                         logger.info("Cannot open trade: {}", reason)
                         break
 
-                    if ticker not in execution_prices or execution_prices[ticker] is None or float(execution_prices[ticker]) <= 0:
-                        logger.warning("Skipping {} because no valid live price was available", ticker)
+                    current_price = self._get_execution_price_with_fallback(ticker, execution_prices)
+                    if current_price is None or current_price <= 0:
+                        logger.warning("No price available for {}, skipping", ticker)
                         continue
 
-                    current_price = float(execution_prices[ticker])
                     num_shares = int(float(decision["size_dollars"]) / current_price)
                     if num_shares < 1:
                         logger.info("Skipping {} — position too small for 1 share at ${:.2f}", ticker, current_price)
@@ -713,6 +834,10 @@ class TradingBot:
                             direction="long",
                             size=float(num_shares * actual_price),
                             entry_price=actual_price,
+                            stop_loss_pct=float(decision["stop_loss_pct"]) if decision.get("stop_loss_pct") is not None else None,
+                            take_profit_pct=(
+                                float(decision["take_profit_pct"]) if decision.get("take_profit_pct") is not None else None
+                            ),
                         )
                         await self.verify_portfolio(context=f"buy:{ticker}")
                         open_tickers.add(ticker)
@@ -752,6 +877,8 @@ class TradingBot:
                 if should_check:
                     await self.watchdog.run_health_check(getattr(self, "_last_prices", None))
                 self._save_state()
+            finally:
+                self.refresh_reporting("trading_cycle")
 
     async def verify_portfolio(self, context: str = "portfolio_check") -> dict[str, Any]:
         summary: dict[str, Any] = {
@@ -761,6 +888,7 @@ class TradingBot:
             "mismatch_count": 0,
             "mismatches": [],
         }
+        blocking_mismatch_count = 0
         try:
             if getattr(self.broker, "is_simulated", False):
                 summary["simulated"] = True
@@ -791,11 +919,22 @@ class TradingBot:
                 portfolio.get("has_open_orders"),
             )
 
-            for ticker in list(self.risk_manager.share_inventory.keys()):
-                if not is_market_open(ticker):
-                    logger.info("Skipping portfolio verification for {} because the market is closed", ticker)
-                    continue
+            if (
+                not portfolio.get("has_holdings")
+                and not portfolio.get("has_open_orders")
+                and (self.risk_manager.share_inventory or self.risk_manager.open_positions)
+            ):
+                logger.warning(
+                    "Platform reports no holdings, but internal state contains inventory/positions. Clearing stale internal state."
+                )
+                summary["reconciled"] = True
+                summary["reconciliation_reason"] = "platform_empty"
+                summary["cleared_inventory_tickers"] = sorted(self.risk_manager.share_inventory.keys())
+                summary["cleared_open_positions"] = len(self.risk_manager.open_positions)
+                self.risk_manager.share_inventory.clear()
+                self.risk_manager.open_positions.clear()
 
+            for ticker in list(self.risk_manager.share_inventory.keys()):
                 position = await self.broker.get_position_info(ticker)
                 internal_shares = self.risk_manager.get_owned_shares(ticker)
                 platform_shares = int(position["owned_shares"])
@@ -831,6 +970,7 @@ class TradingBot:
                             self.risk_manager.share_inventory[ticker]["shares"] = platform_shares
                             self.risk_manager.share_inventory[ticker]["avg_entry"] = float(position.get("avg_entry", 0.0) or 0.0)
                             self.risk_manager.share_inventory[ticker]["total_cost"] = platform_shares * float(position.get("avg_entry", 0.0) or 0.0)
+                    blocking_mismatch_count += 1
 
                 await self._human_delay(1, 2)
         except Exception as exc:
@@ -840,7 +980,8 @@ class TradingBot:
             self.watchdog.record_error("PortfolioVerificationError", str(exc), "broker")
 
         summary["mismatch_count"] = len(summary["mismatches"])
-        if summary["mismatch_count"] > 0:
+        summary["blocking_mismatch_count"] = blocking_mismatch_count
+        if blocking_mismatch_count > 0:
             summary["success"] = False
             self.watchdog.pause_bot(f"Portfolio mismatch detected during {context}")
         self.watchdog.record_trade_verification(summary)
@@ -914,8 +1055,10 @@ class TradingBot:
                 level="critical",
             )
             self._save_state()
+        finally:
+            self.refresh_reporting("end_of_day")
 
-    async def health_check(self) -> None:
+    async def health_check(self) -> dict[str, Any]:
         try:
             await self.verify_portfolio(context="scheduled_health_check")
             status = await self.watchdog.run_health_check(getattr(self, "_last_prices", None))
@@ -925,17 +1068,56 @@ class TradingBot:
             logger.info("Health check status: {}", status.get("overall", "UNKNOWN"))
             logger.info("Gemini report saved to: {}", report_path)
             logger.info("Dashboard saved to: {}", self.project_root / "state" / "dashboard.md")
+            self.refresh_reporting("health_check")
+            return status
         except Exception as exc:
             logger.exception("Health check failed: {}", exc)
+            self.refresh_reporting("health_check_error")
+            return {
+                "timestamp": datetime.now().isoformat(),
+                "overall": "CRITICAL",
+                "warnings": [],
+                "errors": [str(exc)],
+                "checks": {},
+            }
 
-    async def run(self) -> None:
-        await self.initialize()
-        await self.health_check()
+    async def run(self, skip_initialize: bool = False, skip_initial_health_check: bool = False) -> None:
+        if not skip_initialize:
+            await self.initialize()
+        if not skip_initial_health_check:
+            await self.health_check()
+        else:
+            self.refresh_reporting("run_start")
         self.scheduler = AsyncIOScheduler(timezone="UTC")
-        self.scheduler.add_job(self.trading_cycle, "interval", minutes=15, id="trading_cycle", max_instances=1)
-        self.scheduler.add_job(self.end_of_day_routine, "cron", hour=21, minute=0, id="end_of_day")
-        self.scheduler.add_job(self.health_check, "interval", hours=1, id="health_check", max_instances=1)
+        self.scheduler.add_job(
+            self.trading_cycle,
+            "interval",
+            minutes=1,
+            id="trading_cycle",
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=300,
+        )
+        self.scheduler.add_job(
+            self.end_of_day_routine,
+            "cron",
+            hour=21,
+            minute=0,
+            id="end_of_day",
+            coalesce=True,
+            misfire_grace_time=3600,
+        )
+        self.scheduler.add_job(
+            self.health_check,
+            "interval",
+            hours=1,
+            id="health_check",
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=600,
+        )
         self.scheduler.start()
+        self.refresh_reporting("scheduler_started")
 
         try:
             while True:
@@ -947,6 +1129,7 @@ class TradingBot:
                 self.scheduler.shutdown(wait=False)
             await self.broker.close()
             self._save_state()
+            self.refresh_reporting("run_shutdown")
 
 
 if __name__ == "__main__":
