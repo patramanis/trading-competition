@@ -51,11 +51,11 @@ TICKER_MAP: dict[str, dict[str, str | float]] = {
         "platform_url": "https://finance-virtual.com/asset/GBPUSD/live",
     },
     "USD": {
-        "yfinance": "DX-Y.NYB",
+        "yfinance": "UUP",
         "asset_class": "forex",
         "strategy_profile": "mean_reversion",
         "leverage": 1.0,
-        "market_hours": "forex",
+        "market_hours": "us_market",
         "platform_url": "https://finance-virtual.com/asset/USD/live",
     },
     "USDJPY": {

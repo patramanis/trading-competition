@@ -323,6 +323,8 @@ class EnsembleSignalCombiner:
         combined_signals = self.combine_signals(ta_signals, sentiment_signals)
         filtered_signals = self.apply_vol_filter(combined_signals, garch_forecasts)
         competition_end = datetime.fromisoformat(COMPETITION_END)
+        if now.tzinfo is not None and competition_end.tzinfo is None:
+            competition_end = competition_end.replace(tzinfo=now.tzinfo)
         days_remaining = max(1, (competition_end - now).days)
         active_days = int(getattr(risk_manager, "active_days", 0))
         active_days_needed = max(0, 10 - active_days)
@@ -645,14 +647,6 @@ class EnsembleSignalCombiner:
                     entry_time = datetime.fromisoformat(entry_time)
                 except (ValueError, TypeError):
                     entry_time = None
-            max_hours = float(profile.get("max_holding_hours", 24))
-            ticker = str(position.get("ticker", ""))
-            direction = str(position.get("direction", ""))
-            profile_name, profile = self._resolved_profile_config(ticker)
-            signal = float(current_signals.get(ticker, 0.0))
-            if bool(profile.get("invert_signal", False)):
-                signal = -signal
-            entry_time = position.get("entry_time")
             max_hours = float(profile.get("max_holding_hours", 24))
 
             if direction == "long" and signal < -0.35:

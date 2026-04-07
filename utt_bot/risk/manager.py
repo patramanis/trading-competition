@@ -685,12 +685,10 @@ class CompetitionRiskManager:
         self.share_inventory = dict(parsed_state.get("share_inventory", {}))
         self.is_trading_enabled = bool(parsed_state["is_trading_enabled"])
         self.trading_disabled_reason = str(parsed_state.get("trading_disabled_reason", ""))
-        self.daily_stop_loss = float(parsed_state["daily_stop_loss"])
-        self.daily_take_profit = float(parsed_state["daily_take_profit"])
-        self.per_trade_stop_loss = float(parsed_state["per_trade_stop_loss"])
-        self.per_trade_take_profit = float(parsed_state["per_trade_take_profit"])
-        self.max_position_pct = float(parsed_state["max_position_pct"])
-        self.max_open_trades = max(1, int(parsed_state.get("max_open_trades", self.max_open_trades)))
+        # Note: risk parameters (daily_stop_loss, daily_take_profit, per_trade_stop_loss,
+        # per_trade_take_profit, max_position_pct, max_open_trades) are intentionally
+        # NOT restored from saved state. They are always set by the config file passed
+        # to the constructor so that config changes take effect on restart.
 
 
 if __name__ == "__main__":

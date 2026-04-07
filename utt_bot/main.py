@@ -497,9 +497,60 @@ class TradingBot:
 
     async def reconcile_state_with_broker(self, context: str = "startup_reconcile") -> dict[str, Any]:
         summary = await self.verify_portfolio(context=context)
+
+        # On startup, scan ALL tradeable tickers for untracked platform positions
+        if context == "startup_reconcile":
+            untracked = await self._detect_untracked_platform_positions()
+            if untracked:
+                summary["untracked_positions"] = untracked
+                for pos in untracked:
+                    ticker = pos["ticker"]
+                    shares = pos["shares"]
+                    avg_entry = pos["avg_entry"]
+                    self.risk_manager.record_buy(ticker, shares, avg_entry)
+                    self.risk_manager.open_position(
+                        ticker=ticker,
+                        direction="long",
+                        size=float(shares * avg_entry),
+                        entry_price=avg_entry,
+                    )
+                    logger.critical(
+                        "RECOVERED UNTRACKED POSITION: {} — {} shares @ ${:.4f}",
+                        ticker, shares, avg_entry,
+                    )
+                    self.risk_manager.send_notification(
+                        f"Recovered untracked position: {ticker} {shares} shares @ ${avg_entry:.4f}",
+                        level="critical",
+                    )
+
         self._save_state()
         self.refresh_reporting(context)
         return summary
+
+    async def _detect_untracked_platform_positions(self) -> list[dict[str, Any]]:
+        untracked: list[dict[str, Any]] = []
+        known_tickers = set(self.risk_manager.share_inventory.keys())
+        for ticker in get_tradeable_tickers():
+            if ticker in known_tickers:
+                continue
+            try:
+                position = await self.broker.get_position_info(ticker)
+                platform_shares = int(position.get("owned_shares", 0))
+                if platform_shares > 0:
+                    avg_entry = float(position.get("avg_entry", 0.0) or 0.0)
+                    logger.warning(
+                        "UNTRACKED PLATFORM POSITION: {} — {} shares @ ${:.4f}",
+                        ticker, platform_shares, avg_entry,
+                    )
+                    untracked.append({
+                        "ticker": ticker,
+                        "shares": platform_shares,
+                        "avg_entry": avg_entry,
+                    })
+                await self._human_delay(0.5, 1.0)
+            except Exception as exc:
+                logger.warning("Failed to check platform position for {}: {}", ticker, exc)
+        return untracked
 
     async def run_single_live_test(self, forced_ticker: str | None = None) -> dict[str, Any]:
         await self.initialize()
