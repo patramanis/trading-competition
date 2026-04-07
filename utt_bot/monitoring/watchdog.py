@@ -217,11 +217,13 @@ class Watchdog:
 
         should_auto_resume = (
             self.is_paused
-            and "Too many" in self.pause_reason
             and not status["errors"]
-            and not status["warnings"]
+            and status["checks"].get("broker_login", False)
         )
+        # Always auto-resume when the underlying issue (login, errors,
+        # mismatch) has been resolved, regardless of pause reason.
         if should_auto_resume:
+            logger.info("Auto-resuming bot (was paused: {})", self.pause_reason)
             self.resume_bot()
             status["checks"]["is_paused"] = self.is_paused
         elif self.is_paused:

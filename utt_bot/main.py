@@ -523,6 +523,17 @@ class TradingBot:
                         level="critical",
                     )
 
+        # After successful reconciliation, re-enable trading if it was disabled
+        # due to a portfolio mismatch (now resolved by auto-reconciliation)
+        if not self.risk_manager.is_trading_enabled:
+            reason = self.risk_manager.trading_disabled_reason.lower()
+            if "portfolio mismatch" in reason or "mismatch" in reason:
+                logger.info(
+                    "Re-enabling trading after reconciliation (was disabled: {})",
+                    self.risk_manager.trading_disabled_reason,
+                )
+                self.risk_manager.resume_trading()
+
         self._save_state()
         self.refresh_reporting(context)
         return summary
@@ -640,10 +651,8 @@ class TradingBot:
 
                 try:
                     if not await self.broker.check_login():
-                        logger.critical("Broker session expired. Pausing.")
+                        logger.critical("Broker session expired. Skipping cycle (will retry next cycle).")
                         self.watchdog.record_error("LoginExpired", "Broker session expired", "broker")
-                        self.watchdog.pause_bot("Broker login expired")
-                        self.risk_manager.send_notification("LOGIN REQUIRED — bot paused", level="critical")
                         self._save_state()
                         return
                     self._record_external_success("broker.check_login")
@@ -720,6 +729,9 @@ class TradingBot:
                         await self.verify_portfolio(context=f"stop_close:{ticker}")
                     else:
                         error_name = str(result.get("error", "request_failed"))
+                        if error_name == "market_closed":
+                            logger.info("Skipping stop-close for {} — platform reports market closed", ticker)
+                            continue
                         self._record_external_failure("broker.execute_sell", error_name)
                         self.watchdog.record_error("TradeExecutionError", f"{ticker}: {error_name}", "broker")
                         logger.error("Failed to close {}: {}", ticker, error_name)
@@ -812,6 +824,9 @@ class TradingBot:
                         logger.info("EXIT: Sold {} x{} shares | P&L: ${:.2f}", ticker, owned, realized_pnl)
                     elif not result.get("success"):
                         error_name = str(result.get("error", "request_failed"))
+                        if error_name == "market_closed":
+                            logger.info("Skipping exit-close for {} — platform reports market closed", ticker)
+                            continue
                         self._record_external_failure("broker.execute_sell", error_name)
                         self.watchdog.record_error("TradeExecutionError", f"{ticker}: {error_name}", "broker")
                         await self.verify_portfolio(context=f"exit_close_failed:{ticker}")
@@ -895,6 +910,12 @@ class TradingBot:
                         logger.success("Trade executed: buy {} x{} shares", ticker, num_shares)
                     else:
                         error_name = str(result.get("error", "request_failed"))
+                        # market_closed is expected (platform hours differ from our
+                        # local check) — skip the ticker without tripping the
+                        # circuit breaker so the bot keeps trading other assets.
+                        if error_name == "market_closed":
+                            logger.info("Skipping {} — platform reports market closed", ticker)
+                            continue
                         self._record_external_failure("broker.execute_buy", error_name)
                         self.watchdog.record_error("TradeExecutionError", f"{ticker}: {error_name}", "broker")
                         logger.error("Buy FAILED: {} - {}", ticker, error_name)
@@ -985,7 +1006,11 @@ class TradingBot:
                 self.risk_manager.share_inventory.clear()
                 self.risk_manager.open_positions.clear()
 
-            for ticker in list(self.risk_manager.share_inventory.keys()):
+            open_position_tickers = {
+                str(p.get("ticker", "")) for p in self.risk_manager.open_positions
+            }
+            tickers_to_check = set(self.risk_manager.share_inventory.keys()) | open_position_tickers
+            for ticker in sorted(tickers_to_check):
                 position = await self.broker.get_position_info(ticker)
                 internal_shares = self.risk_manager.get_owned_shares(ticker)
                 platform_shares = int(position["owned_shares"])
@@ -1010,18 +1035,50 @@ class TradingBot:
                     )
                     if platform_shares <= 0:
                         self.risk_manager.share_inventory.pop(ticker, None)
+                        vanished = [
+                            p for p in self.risk_manager.open_positions
+                            if p.get("ticker") == ticker
+                        ]
+                        self.risk_manager.open_positions = [
+                            p for p in self.risk_manager.open_positions
+                            if p.get("ticker") != ticker
+                        ]
+                        for p in vanished:
+                            entry_price = float(p.get("entry_price", 0.0))
+                            closed = dict(p)
+                            closed.update(
+                                exit_price=entry_price,
+                                exit_time=datetime.now(tz=UTC),
+                                current_price=entry_price,
+                                pnl=0.0,
+                                reason="platform_disappeared",
+                                status="closed",
+                            )
+                            self.risk_manager.trade_history.append(closed)
+                        if vanished:
+                            logger.warning(
+                                "Auto-removed {} position(s) for {} (platform shows 0 shares, recorded P&L=$0)",
+                                len(vanished),
+                                ticker,
+                            )
+                        summary["mismatches"][-1]["auto_reconciled"] = True
                     else:
+                        avg_entry = float(position.get("avg_entry", 0.0) or 0.0)
                         if ticker not in self.risk_manager.share_inventory:
                             self.risk_manager.share_inventory[ticker] = {
                                 "shares": platform_shares,
-                                "avg_entry": float(position.get("avg_entry", 0.0) or 0.0),
-                                "total_cost": platform_shares * float(position.get("avg_entry", 0.0) or 0.0),
+                                "avg_entry": avg_entry,
+                                "total_cost": platform_shares * avg_entry,
                             }
                         else:
                             self.risk_manager.share_inventory[ticker]["shares"] = platform_shares
-                            self.risk_manager.share_inventory[ticker]["avg_entry"] = float(position.get("avg_entry", 0.0) or 0.0)
-                            self.risk_manager.share_inventory[ticker]["total_cost"] = platform_shares * float(position.get("avg_entry", 0.0) or 0.0)
-                    blocking_mismatch_count += 1
+                            self.risk_manager.share_inventory[ticker]["avg_entry"] = avg_entry
+                            self.risk_manager.share_inventory[ticker]["total_cost"] = platform_shares * avg_entry
+                        logger.warning(
+                            "Auto-corrected inventory for {} to {} shares @ ${:.4f} (platform authoritative)",
+                            ticker, platform_shares, avg_entry,
+                        )
+                        summary["mismatches"][-1]["auto_reconciled"] = True
 
                 await self._human_delay(1, 2)
         except Exception as exc:
