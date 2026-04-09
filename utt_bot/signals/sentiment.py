@@ -447,8 +447,10 @@ class SentimentAnalyzer:
             if not isinstance(base, str) or base not in base_scores:
                 continue
 
-            leverage = float(info.get("leverage", 1.0))
-            if leverage < 0:
+            # Inverse (bear) ETFs get negated sentiment from their base.
+            # Use strategy_profile rather than leverage value.
+            is_bear = info.get("strategy_profile") == "leveraged_bear"
+            if is_bear:
                 derived[ticker] = -base_scores[base]
             else:
                 derived[ticker] = base_scores[base]

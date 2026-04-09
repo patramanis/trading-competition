@@ -194,6 +194,41 @@ class TechnicalAnalyzer:
         # Clamp between 0.7 (low volume dampening) and 1.3 (high volume boost)
         return max(0.7, min(1.3, 0.7 + 0.6 * (ratio - 0.5)))
 
+    @staticmethod
+    def compute_mean_reversion_signal(df: pd.DataFrame, lookback: int = 20) -> float:
+        """Z-score based mean reversion signal for short-term trading.
+
+        When price deviates significantly from its short-term mean, this
+        signal predicts reversion.  A large negative z-score (oversold)
+        produces a positive (buy) signal, and vice-versa.
+        """
+        if df.empty or len(df) < lookback + 5 or "Close" not in df.columns:
+            return 0.0
+
+        close = df["Close"]
+        sma = close.rolling(lookback).mean()
+        std = close.rolling(lookback).std(ddof=0)
+
+        if pd.isna(sma.iloc[-1]) or pd.isna(std.iloc[-1]) or std.iloc[-1] <= 0:
+            return 0.0
+
+        z_score = float((close.iloc[-1] - sma.iloc[-1]) / std.iloc[-1])
+
+        # Strong mean reversion zones
+        if z_score <= -2.0:
+            return 1.0   # Deep oversold — strong buy
+        if z_score <= -1.5:
+            return 0.7
+        if z_score <= -1.0:
+            return 0.35
+        if z_score >= 2.0:
+            return -1.0  # Deep overbought — strong sell
+        if z_score >= 1.5:
+            return -0.7
+        if z_score >= 1.0:
+            return -0.35
+        return 0.0
+
     def compute_signal(self, df: pd.DataFrame) -> float:
         required_columns = [
             "Close",
@@ -268,7 +303,16 @@ class TechnicalAnalyzer:
         ) / directional_weight_sum
 
         vol_multiplier = self._volume_multiplier(df)
-        return self._clamp_signal(weighted_sum * adx_multiplier * vol_multiplier)
+        trend_signal = weighted_sum * adx_multiplier * vol_multiplier
+
+        # Blend in mean reversion for short-term opportunities.
+        # Weight: 20% mean-reversion, 80% trend — enough to capture quick
+        # reversals without fighting established trends.
+        mr_signal = self.compute_mean_reversion_signal(df, lookback=20)
+        mr_weight = self.weights.get("mean_reversion", 0.20)
+        blended = trend_signal * (1.0 - mr_weight) + mr_signal * mr_weight
+
+        return self._clamp_signal(blended)
 
     def get_signal(self, ticker: str, df: pd.DataFrame) -> TechnicalSignal:
         indicator_df = df if "RSI_14" in df.columns else self.compute_indicators(df)

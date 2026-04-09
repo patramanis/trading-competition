@@ -24,14 +24,7 @@ TICKER_MAP: dict[str, dict[str, str | float]] = {
         "market_hours": "24/7",
         "platform_url": "https://finance-virtual.com/asset/BTCUSD/live",
     },
-    "SOL": {
-        "yfinance": "SOL-USD",
-        "asset_class": "crypto",
-        "strategy_profile": "momentum",
-        "leverage": 1.0,
-        "market_hours": "24/7",
-        "platform_url": "https://finance-virtual.com/asset/SOL/live",
-    },
+    # SOL removed — platform shows "Asset Unavailable" (not in catalog)
 
     # --- FOREX ---
     "EURUSD": {
@@ -166,7 +159,7 @@ TICKER_MAP: dict[str, dict[str, str | float]] = {
         "yfinance": "TQQQ",
         "asset_class": "leveraged_etf",
         "strategy_profile": "leveraged_bull",
-        "leverage": 3.0,
+        "leverage": 1.0,
         "base_ticker": "QQQ",
         "market_hours": "us_market",
         "platform_url": "https://finance-virtual.com/asset/TQQQ/live",
@@ -175,7 +168,7 @@ TICKER_MAP: dict[str, dict[str, str | float]] = {
         "yfinance": "UPRO",
         "asset_class": "leveraged_etf",
         "strategy_profile": "leveraged_bull",
-        "leverage": 3.0,
+        "leverage": 1.0,
         "base_ticker": "SPY",
         "market_hours": "us_market",
         "platform_url": "https://finance-virtual.com/asset/UPRO/live",
@@ -184,7 +177,7 @@ TICKER_MAP: dict[str, dict[str, str | float]] = {
         "yfinance": "UCO",
         "asset_class": "leveraged_etf",
         "strategy_profile": "leveraged_bull",
-        "leverage": 2.0,
+        "leverage": 1.0,
         "base_ticker": "OIL",
         "market_hours": "us_market",
         "platform_url": "https://finance-virtual.com/asset/UCO/live",
@@ -195,7 +188,7 @@ TICKER_MAP: dict[str, dict[str, str | float]] = {
         "yfinance": "SQQQ",
         "asset_class": "inverse_etf",
         "strategy_profile": "leveraged_bear",
-        "leverage": -3.0,
+        "leverage": 1.0,
         "base_ticker": "QQQ",
         "market_hours": "us_market",
         "platform_url": "https://finance-virtual.com/asset/SQQQ/live",
@@ -204,7 +197,7 @@ TICKER_MAP: dict[str, dict[str, str | float]] = {
         "yfinance": "SPXU",
         "asset_class": "inverse_etf",
         "strategy_profile": "leveraged_bear",
-        "leverage": -3.0,
+        "leverage": 1.0,
         "base_ticker": "SPY",
         "market_hours": "us_market",
         "platform_url": "https://finance-virtual.com/asset/SPXU/live",
@@ -213,7 +206,7 @@ TICKER_MAP: dict[str, dict[str, str | float]] = {
         "yfinance": "SCO",
         "asset_class": "inverse_etf",
         "strategy_profile": "leveraged_bear",
-        "leverage": -2.0,
+        "leverage": 1.0,
         "base_ticker": "OIL",
         "market_hours": "us_market",
         "platform_url": "https://finance-virtual.com/asset/SCO/live",
@@ -232,7 +225,7 @@ TICKER_MAP: dict[str, dict[str, str | float]] = {
         "yfinance": "SVXY",
         "asset_class": "volatility",
         "strategy_profile": "vol_product_inverse",
-        "leverage": -0.5,
+        "leverage": 1.0,
         "market_hours": "us_market",
         "platform_url": "https://finance-virtual.com/asset/SVXY/live",
     },
@@ -254,93 +247,93 @@ TOTAL_TICKERS = len(ALL_TICKERS)
 
 STRATEGY_PROFILES: dict[str, dict[str, object]] = {
     "momentum": {
-        "rsi_oversold": 30,
-        "rsi_overbought": 70,
+        "rsi_oversold": 28,
+        "rsi_overbought": 72,
         "ta_weights": {"rsi": 0.15, "macd": 0.30, "bb": 0.15, "ema": 0.25, "stoch": 0.15},
-        "signal_threshold_buy": 0.25,
-        "max_position_pct": 0.08,
-        "stop_loss_pct": -0.05,
-        "take_profit_pct": 0.08,
-        "max_holding_hours": 48,
+        "signal_threshold_buy": 0.10,
+        "max_position_pct": 0.40,
+        "stop_loss_pct": -0.04,
+        "take_profit_pct": 0.12,
+        "max_holding_hours": 36,
     },
     "mean_reversion": {
         "rsi_oversold": 25,
         "rsi_overbought": 75,
         "ta_weights": {"rsi": 0.30, "macd": 0.10, "bb": 0.30, "ema": 0.10, "stoch": 0.20},
-        "signal_threshold_buy": 0.35,
-        "max_position_pct": 0.10,
-        "stop_loss_pct": -0.02,
-        "take_profit_pct": 0.03,
+        "signal_threshold_buy": 0.12,
+        "max_position_pct": 0.25,
+        "stop_loss_pct": -0.03,
+        "take_profit_pct": 0.06,
         "max_holding_hours": 24,
     },
     "safe_haven": {
-        "rsi_oversold": 30,
+        "rsi_oversold": 28,
         "rsi_overbought": 75,
         "ta_weights": {"rsi": 0.20, "macd": 0.20, "bb": 0.20, "ema": 0.20, "stoch": 0.20},
-        "signal_threshold_buy": 0.30,
-        "max_position_pct": 0.10,
+        "signal_threshold_buy": 0.12,
+        "max_position_pct": 0.35,
         "stop_loss_pct": -0.03,
-        "take_profit_pct": 0.05,
-        "max_holding_hours": 48,
+        "take_profit_pct": 0.08,
+        "max_holding_hours": 36,
     },
     "broad_market": {
         "rsi_oversold": 28,
         "rsi_overbought": 72,
         "ta_weights": {"rsi": 0.20, "macd": 0.25, "bb": 0.15, "ema": 0.25, "stoch": 0.15},
-        "signal_threshold_buy": 0.30,
-        "max_position_pct": 0.10,
+        "signal_threshold_buy": 0.12,
+        "max_position_pct": 0.30,
         "stop_loss_pct": -0.03,
-        "take_profit_pct": 0.05,
-        "max_holding_hours": 36,
+        "take_profit_pct": 0.08,
+        "max_holding_hours": 24,
     },
     "tech_stock": {
         "rsi_oversold": 25,
         "rsi_overbought": 75,
         "ta_weights": {"rsi": 0.15, "macd": 0.25, "bb": 0.10, "ema": 0.30, "stoch": 0.20},
-        "signal_threshold_buy": 0.35,
-        "max_position_pct": 0.06,
+        "signal_threshold_buy": 0.15,
+        "max_position_pct": 0.20,
         "stop_loss_pct": -0.04,
-        "take_profit_pct": 0.06,
+        "take_profit_pct": 0.10,
         "max_holding_hours": 24,
     },
     "leveraged_bull": {
-        "rsi_oversold": 30,
-        "rsi_overbought": 70,
+        "rsi_oversold": 28,
+        "rsi_overbought": 72,
         "ta_weights": {"rsi": 0.15, "macd": 0.30, "bb": 0.10, "ema": 0.30, "stoch": 0.15},
-        "signal_threshold_buy": 0.25,
-        "max_position_pct": 0.07,
+        "signal_threshold_buy": 0.08,
+        "max_position_pct": 0.40,
         "stop_loss_pct": -0.03,
-        "take_profit_pct": 0.06,
-        "max_holding_hours": 12,
+        "take_profit_pct": 0.08,
+        "max_holding_hours": 16,
     },
     "leveraged_bear": {
-        "rsi_oversold": 30,
-        "rsi_overbought": 70,
+        "rsi_oversold": 28,
+        "rsi_overbought": 72,
         "ta_weights": {"rsi": 0.15, "macd": 0.30, "bb": 0.10, "ema": 0.30, "stoch": 0.15},
-        "signal_threshold_buy": 0.25,
-        "max_position_pct": 0.07,
+        "signal_threshold_buy": 0.08,
+        "max_position_pct": 0.40,
         "stop_loss_pct": -0.03,
-        "take_profit_pct": 0.06,
-        "max_holding_hours": 12,
+        "take_profit_pct": 0.08,
+        "max_holding_hours": 16,
     },
     "vol_product": {
         "rsi_oversold": 20,
         "rsi_overbought": 80,
         "ta_weights": {"rsi": 0.25, "macd": 0.15, "bb": 0.25, "ema": 0.15, "stoch": 0.20},
-        "signal_threshold_buy": 0.30,
-        "max_position_pct": 0.06,
+        "signal_threshold_buy": 0.12,
+        "max_position_pct": 0.20,
         "stop_loss_pct": -0.04,
-        "take_profit_pct": 0.07,
-        "max_holding_hours": 10,
+        "take_profit_pct": 0.10,
+        "max_holding_hours": 12,
     },
     "vol_product_inverse": {
         "rsi_oversold": 25,
         "rsi_overbought": 75,
         "ta_weights": {"rsi": 0.20, "macd": 0.20, "bb": 0.20, "ema": 0.20, "stoch": 0.20},
-        "signal_threshold_buy": 0.25,
-        "max_position_pct": 0.07,
+        "signal_threshold_buy": 0.15,
+        "max_position_pct": 0.15,
         "stop_loss_pct": -0.03,
-        "take_profit_pct": 0.06,
+        "take_profit_pct": 0.08,
         "max_holding_hours": 16,
     },
 }
@@ -371,11 +364,11 @@ COMPETITION_END = "2026-05-01T06:00:00"
 INITIAL_CAPITAL = 10_000
 COMPETITION_DAYS = 30
 ACTIVE_DAY_THRESHOLD = 100
-DAILY_STOP_LOSS = -350
-DAILY_TAKE_PROFIT = 350
-PER_TRADE_STOP_LOSS = -100
-PER_TRADE_TAKE_PROFIT = 150
-MAX_POSITION_PCT = 0.15
+DAILY_STOP_LOSS = -600
+DAILY_TAKE_PROFIT = 2500
+PER_TRADE_STOP_LOSS = -200
+PER_TRADE_TAKE_PROFIT = 500
+MAX_POSITION_PCT = 0.45
 MIN_ACTIVE_DAYS = 10
 
 # Live calibration multipliers (adjust without re-optimizing)
@@ -477,7 +470,7 @@ def is_market_open(ticker: str, reference_time: datetime | None = None) -> bool:
     if hours == "us_market":
         if weekday >= 5:
             return False
-        return (4 * 60) <= minutes_since_midnight <= (20 * 60)
+        return (9 * 60 + 35) <= minutes_since_midnight <= (15 * 60 + 55)
 
     return True
 

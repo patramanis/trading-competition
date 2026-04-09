@@ -41,7 +41,7 @@ class PositionSizingResult(TypedDict):
 
 
 class GARCHRiskModel:
-    def __init__(self, lookback_days: int = 252, refit_hours: int = 6) -> None:
+    def __init__(self, lookback_days: int = 252, refit_hours: int = 1) -> None:
         self.lookback_days = lookback_days
         self.refit_hours = refit_hours
         self.models: dict[str, Any] = {}
@@ -210,9 +210,6 @@ class GARCHRiskModel:
         capital: float,
         max_risk_pct: float = 0.02,
     ) -> PositionSizingResult:
-        from config.settings import TICKER_MAP
-
-        leverage = abs(float(TICKER_MAP.get(ticker, {}).get("leverage", 1.0)))
         forecast = self.forecast_volatility(ticker)
         regime = forecast["regime"]
         max_risk_dollars = capital * max_risk_pct
@@ -224,8 +221,8 @@ class GARCHRiskModel:
         elif regime == "low_vol":
             max_risk_dollars = min(max_risk_dollars * 1.25, capital * 0.03)
 
-        if leverage > 1.0:
-            max_risk_dollars = max_risk_dollars / leverage
+        # Leverage is not available on this platform — all positions are
+        # unleveraged, so no leverage-based reduction is applied.
 
         daily_vol = forecast["daily_vol"]
         if daily_vol <= 0:

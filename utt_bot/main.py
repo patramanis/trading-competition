@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import random
 import sys
+import time
 import tracemalloc
 from typing import Any
 
@@ -30,6 +31,7 @@ from config.settings import (
     LOG_COMPRESSION,
     LOG_RETENTION,
     LOG_ROTATION,
+    PAIR_RELATIONSHIPS,
     TICKER_MAP,
 )
 from data.fetcher import DataFetcher
@@ -41,6 +43,20 @@ from risk.manager import CompetitionRiskManager
 from signals.ensemble import EnsembleSignalCombiner
 from signals.sentiment import RSS_FEEDS, SentimentAnalyzer
 from signals.technical import TechnicalAnalyzer
+
+# Build a lookup: base ticker → preferred inverse ETF for converting short signals.
+# E.g. short SPY → buy SPXU, short QQQ → buy SQQQ, short OIL → buy SCO.
+_SHORT_TO_INVERSE: dict[str, str] = {}
+for _ticker, _rel in PAIR_RELATIONSHIPS.items():
+    _inverses = _rel.get("inverse", [])
+    if isinstance(_inverses, list) and _inverses:
+        # Prefer bear ETFs (SPXU over VIXY for SPY)
+        for _inv in _inverses:
+            if PAIR_RELATIONSHIPS.get(_inv, {}).get("direction") == "bear":
+                _SHORT_TO_INVERSE[_ticker] = _inv
+                break
+        else:
+            _SHORT_TO_INVERSE[_ticker] = _inverses[0]
 
 
 class MockBroker:
@@ -148,7 +164,7 @@ class TradingBot:
             per_trade_stop_loss=float(risk_params.get("per_trade_stop_loss", -100)),
             per_trade_take_profit=float(risk_params.get("per_trade_take_profit", 150)),
             max_position_pct=float(risk_params.get("max_position_pct", 0.15)),
-            max_open_trades=int(risk_params.get("max_open_trades", 5)),
+            max_open_trades=int(risk_params.get("max_open_trades", len(TICKER_MAP))),
         )
         self.ensemble = EnsembleSignalCombiner(config=ensemble_config if isinstance(ensemble_config, dict) else None)
         self.broker: PlaywrightBroker | MockBroker = PlaywrightBroker(headless=True)
@@ -161,6 +177,7 @@ class TradingBot:
         self._circuit_breaker_state = "closed"
         self._circuit_breaker_open_until: datetime | None = None
         self._circuit_breaker_reason = ""
+        self._market_closed_until: dict[str, float] = {}  # ticker -> monotonic ts when cache expires
         self._last_prices: dict[str, float] = {}
         self._last_raw_prices: dict[str, float] = {}
 
@@ -513,6 +530,7 @@ class TradingBot:
                         direction="long",
                         size=float(shares * avg_entry),
                         entry_price=avg_entry,
+                        force=True,
                     )
                     logger.critical(
                         "RECOVERED UNTRACKED POSITION: {} — {} shares @ ${:.4f}",
@@ -525,14 +543,16 @@ class TradingBot:
 
         # After successful reconciliation, re-enable trading if it was disabled
         # due to a portfolio mismatch (now resolved by auto-reconciliation)
+        # or due to consecutive errors from a previous session (now stale).
         if not self.risk_manager.is_trading_enabled:
             reason = self.risk_manager.trading_disabled_reason.lower()
-            if "portfolio mismatch" in reason or "mismatch" in reason:
+            if "portfolio mismatch" in reason or "mismatch" in reason or "consecutive errors" in reason:
                 logger.info(
                     "Re-enabling trading after reconciliation (was disabled: {})",
                     self.risk_manager.trading_disabled_reason,
                 )
                 self.risk_manager.resume_trading()
+                self.watchdog.resume_bot()
 
         self._save_state()
         self.refresh_reporting(context)
@@ -663,6 +683,19 @@ class TradingBot:
                     self._save_state()
                     return
 
+                # --- Portfolio sync: read platform portfolio state each cycle ---
+                try:
+                    portfolio = await self.broker.get_portfolio_summary()
+                    if portfolio.get("success"):
+                        logger.info(
+                            "Portfolio sync: total_value=${} | holdings={} | orders={}",
+                            portfolio.get("total_value"),
+                            portfolio.get("has_holdings"),
+                            portfolio.get("has_open_orders"),
+                        )
+                except Exception as exc:
+                    logger.warning("Portfolio sync failed: {} — continuing", exc.__class__.__name__)
+
                 try:
                     tradeable_tickers = get_tradeable_tickers()
                     logger.info(
@@ -680,7 +713,10 @@ class TradingBot:
                         )
                         prices: dict[str, float] = {}
                     else:
-                        prices = self.data_fetcher.fetch_all_live_prices(tickers=tradeable_tickers)
+                        # Batch download — single yfinance call for all tickers
+                        prices = self.data_fetcher.fetch_all_live_prices_batch(
+                            tickers=tradeable_tickers,
+                        )
                     self._record_external_success("market_data.fetch_all_live_prices")
                 except Exception as exc:
                     self._record_external_failure("market_data.fetch_all_live_prices", exc.__class__.__name__)
@@ -704,6 +740,10 @@ class TradingBot:
                     market_type = str(TICKER_MAP.get(ticker, {}).get("market_hours", "unknown"))
                     if not is_market_open(ticker) and market_type != "24/7":
                         logger.info("Skipping stop execution for {} - market likely closed ({})", ticker, market_type)
+                        continue
+                    cached_until = self._market_closed_until.get(ticker, 0)
+                    if time.monotonic() < cached_until:
+                        logger.info("Skipping stop-close for {} — cached market closed ({:.0f}s left)", ticker, cached_until - time.monotonic())
                         continue
                     owned = self.risk_manager.get_owned_shares(ticker)
                     if owned <= 0:
@@ -730,7 +770,8 @@ class TradingBot:
                     else:
                         error_name = str(result.get("error", "request_failed"))
                         if error_name == "market_closed":
-                            logger.info("Skipping stop-close for {} — platform reports market closed", ticker)
+                            self._market_closed_until[ticker] = time.monotonic() + 900
+                            logger.info("Skipping stop-close for {} — platform reports market closed (cached 15m)", ticker)
                             continue
                         self._record_external_failure("broker.execute_sell", error_name)
                         self.watchdog.record_error("TradeExecutionError", f"{ticker}: {error_name}", "broker")
@@ -741,13 +782,10 @@ class TradingBot:
                             return
 
                 try:
-                    intraday_data: dict[str, pd.DataFrame] = {}
-                    for index, ticker in enumerate(tradeable_tickers):
-                        intra = self.data_fetcher.fetch_intraday(ticker, period="5d", interval="1h")
-                        if not intra.empty:
-                            intraday_data[ticker] = intra
-                        if index < len(tradeable_tickers) - 1:
-                            await asyncio.sleep(1)
+                    # Batch intraday download — single yfinance call
+                    intraday_data = self.data_fetcher.fetch_all_intraday_batch(
+                        tickers=list(tradeable_tickers),
+                    )
 
                     ta_input: dict[str, pd.DataFrame] = {}
                     for ticker in TICKER_MAP:
@@ -792,6 +830,10 @@ class TradingBot:
                     if not is_market_open(ticker) and market_type != "24/7":
                         logger.info("Skipping exit execution for {} - market likely closed ({})", ticker, market_type)
                         continue
+                    cached_until = self._market_closed_until.get(ticker, 0)
+                    if time.monotonic() < cached_until:
+                        logger.info("Skipping exit-close for {} — cached market closed ({:.0f}s left)", ticker, cached_until - time.monotonic())
+                        continue
                     owned = self.risk_manager.get_owned_shares(ticker)
                     if owned <= 0:
                         continue
@@ -825,7 +867,8 @@ class TradingBot:
                     elif not result.get("success"):
                         error_name = str(result.get("error", "request_failed"))
                         if error_name == "market_closed":
-                            logger.info("Skipping exit-close for {} — platform reports market closed", ticker)
+                            self._market_closed_until[ticker] = time.monotonic() + 900
+                            logger.info("Skipping exit-close for {} — platform reports market closed (cached 15m)", ticker)
                             continue
                         self._record_external_failure("broker.execute_sell", error_name)
                         self.watchdog.record_error("TradeExecutionError", f"{ticker}: {error_name}", "broker")
@@ -845,15 +888,36 @@ class TradingBot:
                 self._log_entry_diagnostics(entry_diagnostics, execution_prices)
 
                 open_tickers = self._open_position_tickers()
+                max_new_trades_per_cycle = int(self.ensemble.config.get("max_new_trades_per_cycle", 6))
+                trades_executed_this_cycle = 0
+                cumulative_spent = 0.0
                 for decision in decisions:
+                    if trades_executed_this_cycle >= max_new_trades_per_cycle:
+                        logger.info("Reached max {} new trades per cycle", max_new_trades_per_cycle)
+                        break
+
                     ticker = str(decision["ticker"])
                     direction = str(decision.get("direction", "long"))
 
                     # Platform only supports buy/sell, not short selling.
-                    # Short exposure is achieved via inverse ETFs (SQQQ, SPXU, SCO).
+                    # Convert short signals on base assets to BUY on their inverse ETF.
                     if direction != "long":
-                        logger.info("Skipping {} — short signal ignored (use inverse ETFs)", ticker)
-                        continue
+                        inverse_ticker = _SHORT_TO_INVERSE.get(ticker)
+                        if inverse_ticker and inverse_ticker in TICKER_MAP:
+                            logger.info(
+                                "Converting short {} → long {} (inverse ETF proxy)",
+                                ticker,
+                                inverse_ticker,
+                            )
+                            ticker = inverse_ticker
+                            direction = "long"
+                            # Update price for the inverse ticker
+                            decision = dict(decision)
+                            decision["ticker"] = ticker
+                            decision["direction"] = direction
+                        else:
+                            logger.info("Skipping {} — short signal, no inverse ETF available", ticker)
+                            continue
 
                     if ticker in open_tickers:
                         logger.info("Skipping {} because a position is already open", ticker)
@@ -879,6 +943,43 @@ class TradingBot:
                         logger.info("Skipping {} — position too small for 1 share at ${:.2f}", ticker, current_price)
                         continue
 
+                    # Skip tickers recently reported as market-closed by platform
+                    cached_until = self._market_closed_until.get(ticker, 0)
+                    if time.monotonic() < cached_until:
+                        logger.info("Skipping {} — cached market closed ({:.0f}s left)", ticker, cached_until - time.monotonic())
+                        continue
+
+                    # --- Pre-buy cash balance check ---
+                    # Verify the platform actually has enough cash for this trade
+                    # before attempting to execute.
+                    try:
+                        position_info = await self.broker.get_position_info(ticker)
+                        cash_available = float(position_info.get("cash_balance", 0.0) or 0.0)
+                        # Subtract what we already committed this cycle
+                        cash_available = max(0.0, cash_available - cumulative_spent)
+                        total_cost = num_shares * current_price
+                        if cash_available < total_cost * 0.95:
+                            # Not enough cash — reduce shares to fit available cash
+                            affordable_shares = int(cash_available * 0.95 / current_price)
+                            if affordable_shares < 1:
+                                logger.warning(
+                                    "Skipping {} — insufficient cash: need ${:.2f}, have ${:.2f}",
+                                    ticker,
+                                    total_cost,
+                                    cash_available,
+                                )
+                                continue
+                            logger.info(
+                                "Reduced {} shares from {} to {} to fit cash ${:.2f}",
+                                ticker,
+                                num_shares,
+                                affordable_shares,
+                                cash_available,
+                            )
+                            num_shares = affordable_shares
+                    except Exception as exc:
+                        logger.warning("Pre-buy cash check failed for {}: {} — proceeding", ticker, exc)
+
                     if not self._allow_outbound_requests("trade_execution"):
                         self._save_state()
                         return
@@ -895,7 +996,7 @@ class TradingBot:
                         self._record_external_success("broker.execute_buy")
                         actual_price = float(result.get("avg_entry", current_price) or current_price)
                         self.risk_manager.record_buy(ticker, num_shares, actual_price)
-                        self.risk_manager.open_position(
+                        position = self.risk_manager.open_position(
                             ticker=ticker,
                             direction="long",
                             size=float(num_shares * actual_price),
@@ -905,8 +1006,13 @@ class TradingBot:
                                 float(decision["take_profit_pct"]) if decision.get("take_profit_pct") is not None else None
                             ),
                         )
+                        # Store signal strength so the exit logic can scale holding
+                        # time and stop/profit targets dynamically.
+                        position["signal_strength"] = float(decision.get("signal_strength", 0.0))
                         await self.verify_portfolio(context=f"buy:{ticker}")
                         open_tickers.add(ticker)
+                        trades_executed_this_cycle += 1
+                        cumulative_spent += float(num_shares * actual_price)
                         logger.success("Trade executed: buy {} x{} shares", ticker, num_shares)
                     else:
                         error_name = str(result.get("error", "request_failed"))
@@ -914,7 +1020,12 @@ class TradingBot:
                         # local check) — skip the ticker without tripping the
                         # circuit breaker so the bot keeps trading other assets.
                         if error_name == "market_closed":
-                            logger.info("Skipping {} — platform reports market closed", ticker)
+                            self._market_closed_until[ticker] = time.monotonic() + 900  # 15 min
+                            logger.info("Skipping {} — platform reports market closed (cached 15m)", ticker)
+                            continue
+                        if error_name == "asset_unavailable":
+                            self._market_closed_until[ticker] = time.monotonic() + 86400  # 24 h
+                            logger.warning("Skipping {} — asset removed from platform (cached 24h)", ticker)
                             continue
                         self._record_external_failure("broker.execute_buy", error_name)
                         self.watchdog.record_error("TradeExecutionError", f"{ticker}: {error_name}", "broker")

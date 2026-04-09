@@ -196,6 +196,171 @@ class DataFetcher:
             logger.debug("Sleeping {:.2f}s to respect live price rate limit", sleep_for)
             time.sleep(sleep_for)
 
+    # ------------------------------------------------------------------
+    # Batch download helpers (single yfinance call for the whole universe)
+    # ------------------------------------------------------------------
+
+    def fetch_all_live_prices_batch(
+        self,
+        tickers: list[str] | tuple[str, ...] | None = None,
+        open_only: bool = True,
+    ) -> dict[str, float]:
+        """Download 1-min price data for *all* requested tickers in a single
+        ``yfinance.download`` call. This replaces the per-ticker loop and
+        slashes the number of HTTP requests from N to 1.
+        """
+        from config.settings import get_yfinance_symbol
+
+        selected = list(tickers) if tickers is not None else list(ALL_TICKERS)
+        if open_only:
+            selected = [t for t in selected if is_market_open(t)]
+        if not selected:
+            return {}
+
+        yf_symbols = [get_yfinance_symbol(t) for t in selected]
+        symbol_to_ticker: dict[str, str] = {}
+        for t in selected:
+            symbol_to_ticker[get_yfinance_symbol(t)] = t
+
+        self._throttle_provider(
+            provider="yfinance_live_batch",
+            min_interval=MARKET_DATA_MIN_INTERVAL_SECONDS,
+            max_requests=MARKET_DATA_MAX_REQUESTS_PER_5M,
+            window_seconds=300,
+        )
+
+        logger.info("BATCH MARKET REQUEST: live prices for {} tickers: {}", len(yf_symbols), yf_symbols)
+        try:
+            raw = yf.download(
+                yf_symbols,
+                period="1d",
+                interval="1m",
+                auto_adjust=False,
+                progress=False,
+                threads=False,
+                timeout=30,
+            )
+        except Exception as exc:
+            logger.error("Batch live download failed: {}", exc)
+            return {}
+        self._last_live_fetch_at = time.monotonic()
+
+        if raw.empty:
+            logger.warning("Batch live download returned no data")
+            return {}
+
+        prices: dict[str, float] = {}
+
+        if len(selected) == 1:
+            # Single ticker — columns are NOT MultiIndex
+            cols = raw.columns
+            if isinstance(cols, pd.MultiIndex):
+                raw.columns = cols.get_level_values(0)
+            if "Close" in raw.columns:
+                close_series = raw["Close"].dropna()
+                if not close_series.empty:
+                    price = float(close_series.iloc[-1])
+                    ticker = selected[0]
+                    if ticker == "USDJPY" and price > 0:
+                        price = 1.0 / price
+                    prices[ticker] = price
+        else:
+            # Multiple tickers — MultiIndex (PriceCol, Ticker)
+            if isinstance(raw.columns, pd.MultiIndex):
+                for yf_sym, ticker in symbol_to_ticker.items():
+                    try:
+                        if yf_sym in raw["Close"].columns:
+                            close_series = raw["Close"][yf_sym].dropna()
+                            if not close_series.empty:
+                                price = float(close_series.iloc[-1])
+                                if ticker == "USDJPY" and price > 0:
+                                    price = 1.0 / price
+                                prices[ticker] = price
+                    except (KeyError, IndexError):
+                        pass
+
+        logger.info("Batch price fetch: got {} prices from {} requested", len(prices), len(selected))
+        return prices
+
+    def fetch_all_intraday_batch(
+        self,
+        tickers: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, pd.DataFrame]:
+        """Download 5-day hourly data for all tickers in a single call."""
+        from config.settings import get_yfinance_symbol
+
+        selected = list(tickers) if tickers is not None else list(ALL_TICKERS)
+        if not selected:
+            return {}
+
+        yf_symbols = [get_yfinance_symbol(t) for t in selected]
+        symbol_to_ticker: dict[str, str] = {}
+        for t in selected:
+            symbol_to_ticker[get_yfinance_symbol(t)] = t
+
+        self._throttle_provider(
+            provider="yfinance_intraday_batch",
+            min_interval=MARKET_DATA_MIN_INTERVAL_SECONDS,
+            max_requests=MARKET_DATA_MAX_REQUESTS_PER_5M,
+            window_seconds=300,
+        )
+
+        logger.info("BATCH MARKET REQUEST: intraday for {} tickers", len(yf_symbols))
+        try:
+            raw = yf.download(
+                yf_symbols,
+                period="5d",
+                interval="1h",
+                progress=False,
+                auto_adjust=True,
+                threads=False,
+                timeout=30,
+            )
+        except Exception as exc:
+            logger.error("Batch intraday download failed: {}", exc)
+            return {}
+
+        if raw.empty:
+            return {}
+
+        result: dict[str, pd.DataFrame] = {}
+
+        if len(selected) == 1:
+            normalized = self._normalize_ohlcv(raw)
+            ticker = selected[0]
+            if ticker == "USDJPY" and not normalized.empty:
+                normalized = self._invert_usdjpy_ohlcv(normalized)
+            if not normalized.empty:
+                result[ticker] = normalized
+        else:
+            if isinstance(raw.columns, pd.MultiIndex):
+                for yf_sym, ticker in symbol_to_ticker.items():
+                    try:
+                        cols: dict[str, pd.Series] = {}
+                        for price_col in ("Open", "High", "Low", "Close", "Volume"):
+                            if (price_col, yf_sym) in raw.columns:
+                                cols[price_col] = raw[(price_col, yf_sym)]
+                        if not cols or "Close" not in cols:
+                            continue
+                        ticker_df = pd.DataFrame(cols, index=raw.index).dropna(subset=["Close"])
+                        if ticker_df.empty:
+                            continue
+                        if "Volume" not in ticker_df.columns:
+                            ticker_df["Volume"] = 0
+                        ticker_df["Returns"] = np.log(
+                            ticker_df["Close"] / ticker_df["Close"].shift(1)
+                        )
+                        if ticker == "USDJPY":
+                            ticker_df = self._invert_usdjpy_ohlcv(ticker_df)
+                        result[ticker] = ticker_df
+                    except Exception as exc:
+                        logger.warning("Intraday extraction failed for {}: {}", ticker, exc)
+
+        logger.info(
+            "Batch intraday fetch: got {} datasets from {} requested", len(result), len(selected)
+        )
+        return result
+
     def _throttle_provider(
         self,
         provider: str,

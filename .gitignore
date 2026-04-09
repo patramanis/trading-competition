@@ -158,6 +158,8 @@ utt_bot/notifications.log
 utt_bot/sentiment_mem_stdout.txt
 utt_bot/sentiment_mem_stderr.txt
 utt_bot/optimization/study.pkl
+# Encryption key file (auto-generated at runtime)
+*.state.key
 utt_bot/optimization/study.sqlite3
 utt_bot/optimization/validation_results.json
 utt_bot/optimization/optimization_report.txt
@@ -227,3 +229,8 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+
+
+start_trading.bat
+start_trading.sh

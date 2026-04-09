@@ -19,6 +19,8 @@ from config.settings import (
     BROKER_MAX_ACTIONS_PER_15M,
     BROKER_MIN_ACTION_INTERVAL_SECONDS,
     MAX_LOCAL_LOG_BYTES,
+    PLAYWRIGHT_PASSWORD,
+    PLAYWRIGHT_USERNAME,
     PROJECT_ROOT,
 )
 
@@ -114,6 +116,12 @@ class PlaywrightBroker:
         await self._human_delay(1.0, 2.0)
 
         if await page.locator(LOGIN_INDICATOR).count() == 0:
+            # Session expired — attempt auto-login if credentials are set
+            if PLAYWRIGHT_USERNAME and PLAYWRIGHT_PASSWORD:
+                logger.info("Session expired, attempting auto-login...")
+                if await self._perform_login(page):
+                    self.is_connected = True
+                    return True
             await self._take_screenshot("login_required")
             logger.warning("Broker session requires manual login")
             self.is_connected = False
@@ -121,6 +129,64 @@ class PlaywrightBroker:
 
         self.is_connected = True
         return True
+
+    async def _perform_login(self, page: Page) -> bool:
+        """Fill in the login form and submit credentials."""
+        try:
+            base_url = self._require_base_url()
+            # Navigate to the login page if not already there
+            if "/login" not in page.url:
+                await page.goto(f"{base_url}/login", wait_until="domcontentloaded")
+                await self._human_delay(1.0, 2.0)
+
+            # Fill identifier (username/email) field
+            identifier_input = page.locator("input[name='identifier'], input[placeholder*='username'], input[placeholder*='email']")
+            if await identifier_input.count() == 0:
+                logger.warning("Auto-login failed: cannot find identifier input field")
+                await self._take_screenshot("autologin_no_identifier")
+                return False
+
+            await identifier_input.first.click()
+            await self._human_delay(0.3, 0.6)
+            await identifier_input.first.fill(PLAYWRIGHT_USERNAME)
+            await self._human_delay(0.3, 0.6)
+
+            # Fill password field
+            password_input = page.locator("input[type='password']")
+            if await password_input.count() == 0:
+                logger.warning("Auto-login failed: cannot find password input field")
+                await self._take_screenshot("autologin_no_password")
+                return False
+
+            await password_input.first.click()
+            await self._human_delay(0.3, 0.6)
+            await password_input.first.fill(PLAYWRIGHT_PASSWORD)
+            await self._human_delay(0.5, 1.0)
+
+            # Click sign-in button
+            sign_in_button = page.locator("button:has-text('Sign in'), button:has-text('Login'), button[type='submit']")
+            if await sign_in_button.count() == 0:
+                logger.warning("Auto-login failed: cannot find sign-in button")
+                await self._take_screenshot("autologin_no_button")
+                return False
+
+            await sign_in_button.first.click()
+            await self._human_delay(2.0, 4.0)
+
+            # Verify login succeeded
+            if await page.locator(LOGIN_INDICATOR).count() > 0:
+                logger.info("Auto-login successful")
+                await self._take_screenshot("autologin_success")
+                return True
+
+            logger.warning("Auto-login failed: Logout button not found after login attempt")
+            await self._take_screenshot("autologin_failed")
+            return False
+
+        except Exception as exc:
+            logger.error("Auto-login error: {}", exc)
+            await self._take_screenshot("autologin_error")
+            return False
 
     async def _human_delay(self, min_sec: float = 1.0, max_sec: float = 3.0) -> None:
         await asyncio.sleep(random.uniform(min_sec, max_sec))
@@ -326,6 +392,14 @@ class PlaywrightBroker:
                 result = {"success": False, "error": "market_closed", "ticker": ticker, "timestamp": timestamp}
                 self._append_execution_log(result)
                 return result
+
+            # Check if the asset has been removed from the platform catalog
+            if await page.locator("text=Asset Unavailable").count() > 0:
+                logger.warning("Asset {} is unavailable on platform — removed from catalog", ticker)
+                result = {"success": False, "error": "asset_unavailable", "ticker": ticker, "timestamp": timestamp}
+                self._append_execution_log(result)
+                return result
+
             position_before = await self.get_position_info(ticker)
             await self._take_screenshot(f"pre_buy_{ticker}")
 

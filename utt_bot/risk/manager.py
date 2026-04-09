@@ -28,6 +28,7 @@ from config.settings import (
     PROJECT_ROOT,
     STATE_ENCRYPTION_KEY,
     STATE_KEY_PATH,
+    TOTAL_TICKERS,
 )
 
 SCORING_TABLE: dict[int, int] = {
@@ -139,7 +140,7 @@ class CompetitionRiskManager:
         self.per_trade_stop_loss = float(PER_TRADE_STOP_LOSS if per_trade_stop_loss is None else per_trade_stop_loss)
         self.per_trade_take_profit = float(PER_TRADE_TAKE_PROFIT if per_trade_take_profit is None else per_trade_take_profit)
         self.max_position_pct = float(MAX_POSITION_PCT if max_position_pct is None else max_position_pct)
-        self.max_open_trades = max(1, int(5 if max_open_trades is None else max_open_trades))
+        self.max_open_trades = max(1, int(TOTAL_TICKERS if max_open_trades is None else max_open_trades))
         self.notifications_enabled = bool(notifications_enabled)
 
     @staticmethod
@@ -299,8 +300,6 @@ class CompetitionRiskManager:
     def can_open_trade(self) -> tuple[bool, str]:
         if not self.is_trading_enabled:
             return False, self.trading_disabled_reason or "Trading disabled"
-        if len(self.open_positions) >= self.max_open_trades:
-            return False, "Max open trades reached"
         if self.daily_pnl <= self.daily_stop_loss:
             return False, "Daily stop loss reached"
         if self.daily_pnl >= self.daily_take_profit:
@@ -431,10 +430,12 @@ class CompetitionRiskManager:
         entry_price: float,
         stop_loss_pct: float | None = None,
         take_profit_pct: float | None = None,
+        force: bool = False,
     ) -> PositionRecord:
-        allowed, reason = self.can_open_trade()
-        if not allowed:
-            raise ValueError(f"Cannot open trade: {reason}")
+        if not force:
+            allowed, reason = self.can_open_trade()
+            if not allowed:
+                raise ValueError(f"Cannot open trade: {reason}")
         if direction not in {"long", "short"}:
             raise ValueError("Direction must be 'long' or 'short'")
         if size <= 0:
@@ -518,7 +519,20 @@ class CompetitionRiskManager:
                 continue
 
             position["current_price"] = float(current_price)
+
+            # --- Trailing stop: ratchet stop-loss when price moves in our favour ---
+            entry_price = float(position["entry_price"])
             if position["direction"] == "long":
+                # How far is current SL from entry as a fraction (negative number)
+                sl_pct = (float(position["stop_loss_price"]) - entry_price) / entry_price if entry_price > 0 else -0.03
+                # If price rose >2% above entry, move SL up to lock in some profit
+                gain_pct = (current_price - entry_price) / entry_price if entry_price > 0 else 0.0
+                if gain_pct > 0.02:
+                    # Trail at 60% of the gain (keep 40% as buffer)
+                    new_sl = entry_price * (1 + gain_pct * 0.6)
+                    if new_sl > float(position["stop_loss_price"]):
+                        position["stop_loss_price"] = float(new_sl)
+
                 if current_price <= position["stop_loss_price"]:
                     closures.append({
                         "position_id": position["id"],
@@ -534,6 +548,13 @@ class CompetitionRiskManager:
                         "reason": "TAKE_PROFIT_HIT",
                     })
             else:
+                # Short trailing: if price fell >2% below entry, tighten SL
+                loss_pct = (entry_price - current_price) / entry_price if entry_price > 0 else 0.0
+                if loss_pct > 0.02:
+                    new_sl = entry_price * (1 - loss_pct * 0.6)
+                    if new_sl < float(position["stop_loss_price"]):
+                        position["stop_loss_price"] = float(new_sl)
+
                 if current_price >= position["stop_loss_price"]:
                     closures.append({
                         "position_id": position["id"],

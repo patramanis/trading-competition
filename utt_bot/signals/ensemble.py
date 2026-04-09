@@ -150,6 +150,43 @@ class EnsembleSignalCombiner:
             profile[key] = value
         return profile_name, profile
 
+    # ------------------------------------------------------------------
+    # Confidence-adaptive exit scaling
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _confidence_scaled_take_profit(signal_strength: float, base_tp: float) -> float:
+        """More confident signal → wider take-profit to let winners run.
+        Less confident → tighter target for quick, safe profit.
+
+        Scale: 80% of base at minimum confidence, up to 250% at max confidence.
+        """
+        confidence = min(abs(signal_strength), 1.0)
+        scale = 0.8 + 1.7 * confidence
+        return float(base_tp * scale)
+
+    @staticmethod
+    def _confidence_scaled_stop_loss(signal_strength: float, base_sl: float) -> float:
+        """Less confident → tighter stop loss (protect capital faster).
+        More confident → allow wider stop (base_sl is a negative value).
+
+        Scale: 60% of base (tighter) at min confidence, 100% at max.
+        """
+        confidence = min(abs(signal_strength), 1.0)
+        scale = 0.6 + 0.4 * confidence
+        return float(base_sl * scale)
+
+    @staticmethod
+    def _confidence_scaled_holding_hours(signal_strength: float, base_hours: int) -> int:
+        """Less confident → shorter holding period for quick exit.
+        More confident → hold up to full duration.
+
+        Scale: 30% of base at min confidence, 100% at max. Minimum 2 hours.
+        """
+        confidence = min(abs(signal_strength), 1.0)
+        scale = 0.3 + 0.7 * confidence
+        return max(2, int(base_hours * scale))
+
     def combine_signals(
         self,
         ta_signals: dict[str, float],
@@ -189,10 +226,10 @@ class EnsembleSignalCombiner:
             # an edge because it can decode uncertainty. Boost the signal instead
             # of killing it.  Only dampen when signal is weak / unclear.
             signal_confidence = abs(combined_signal)
-            if regime in ("extreme_vol", "high_vol") and signal_confidence > 0.25:
+            if regime in ("extreme_vol", "high_vol") and signal_confidence > 0.15:
                 # Strong signal + high vol = opportunity.  Scale the multiplier
                 # toward 1.0 proportionally to signal strength.
-                opportunity_boost = min(1.0, signal_confidence / 0.6)  # 0→0 at 0.25, 1.0 at 0.6+
+                opportunity_boost = min(1.0, signal_confidence / 0.4)  # 0→0 at 0.15, 1.0 at 0.4+
                 multiplier = base_multiplier + (1.0 - base_multiplier) * opportunity_boost
             else:
                 multiplier = base_multiplier
@@ -329,12 +366,19 @@ class EnsembleSignalCombiner:
         active_days = int(getattr(risk_manager, "active_days", 0))
         active_days_needed = max(0, 10 - active_days)
         urgency_multiplier = 1.0
-        if active_days_needed > 0 and days_remaining <= active_days_needed * 2:
-            urgency_multiplier = 1.3
+        if active_days_needed > 0:
+            urgency_ratio = active_days_needed / max(1, days_remaining)
+            if urgency_ratio >= 0.5:
+                urgency_multiplier = 1.5
+            elif urgency_ratio >= 0.3:
+                urgency_multiplier = 1.35
+            elif active_days_needed > 0:
+                urgency_multiplier = 1.2
             logger.info(
-                "URGENCY: Need {} active days in {} remaining days. Multiplier: {:.1f}",
+                "URGENCY: Need {} active days in {} remaining days. Ratio: {:.2f}. Multiplier: {:.1f}",
                 active_days_needed,
                 days_remaining,
+                urgency_ratio,
                 urgency_multiplier,
             )
 
@@ -355,9 +399,9 @@ class EnsembleSignalCombiner:
             base_signal = float(filtered_signals[base])
             direction = str(relationships.get("direction", "bull"))
             own_signal = float(filtered_signals[ticker])
-            if abs(own_signal) < 0.1 and abs(base_signal) > 0.15:
+            if abs(own_signal) < 0.1 and abs(base_signal) > 0.10:
                 derived = -base_signal if direction == "bear" else base_signal
-                filtered_signals[ticker] = self._clamp_signal(derived * 0.8)
+                filtered_signals[ticker] = self._clamp_signal(derived * 0.9)
                 logger.debug(
                     "Derived {} signal from {}: {:.3f} -> {:.3f}",
                     ticker,
@@ -366,12 +410,26 @@ class EnsembleSignalCombiner:
                     filtered_signals[ticker],
                 )
 
-        ranked_tickers = sorted(filtered_signals, key=lambda ticker: abs(filtered_signals[ticker]), reverse=True)
+        # Priority tickers get ranked higher: oil-related and commodities are
+        # the best opportunities during the oil war.
+        _PRIORITY_BOOST: dict[str, float] = {
+            "OIL": 0.50, "UCO": 0.45, "SCO": 0.45,
+            "GOLD": 0.30, "SILVER": 0.25,
+            "TQQQ": 0.15, "SQQQ": 0.15, "UPRO": 0.15, "SPXU": 0.15,
+        }
+
+        def _ranking_score(ticker: str) -> float:
+            base = abs(filtered_signals.get(ticker, 0.0))
+            boost = _PRIORITY_BOOST.get(ticker, 0.0)
+            return base + boost
+
+        ranked_tickers = sorted(filtered_signals, key=_ranking_score, reverse=True)
 
         simulated_open_positions = [dict(position) for position in risk_manager.open_positions]
         decisions: list[EnsembleDecision] = []
         diagnostics: list[EntryDiagnostic] = []
         portfolio_gate_reason: str | None = None
+        remaining_budget = float(risk_manager.capital) - float(risk_manager._allocated_capital(risk_manager.open_positions))
 
         for ticker in ranked_tickers:
             signal_strength = float(filtered_signals[ticker])
@@ -511,10 +569,28 @@ class EnsembleSignalCombiner:
                 )
                 continue
 
+            if remaining_budget < 10:
+                diagnostics.append(
+                    {
+                        "ticker": ticker,
+                        "strategy_profile": profile_name,
+                        "ta_component": ta_component,
+                        "sentiment_component": sentiment_component,
+                        "combined_signal": combined_signal,
+                        "signal_strength": signal_strength,
+                        "buy_threshold": buy_threshold,
+                        "min_confidence": effective_min_confidence,
+                        "vol_regime": vol_regime,
+                        "size_dollars": 0.0,
+                        "reason": f"no_budget_remaining(${remaining_budget:.0f})",
+                    }
+                )
+                continue
+
             garch_size = float(garch_forecasts.get(ticker, {}).get("position_dollars", 0.0))
             max_pct = float(profile.get("max_position_pct", 0.10))
             asset_max = float(risk_manager.capital) * max_pct
-            position_size = min(garch_size, asset_max)
+            position_size = min(garch_size, asset_max, remaining_budget)
             if position_size <= 0:
                 diagnostics.append(
                     {
@@ -561,9 +637,15 @@ class EnsembleSignalCombiner:
                 "sentiment_component": sentiment_component,
                 "vol_regime": vol_regime,
                 "strategy_profile": profile_name,
-                "max_holding_hours": int(profile.get("max_holding_hours", 24)),
-                "stop_loss_pct": float(profile.get("stop_loss_pct", -0.03)),
-                "take_profit_pct": float(profile.get("take_profit_pct", 0.05)),
+                "max_holding_hours": self._confidence_scaled_holding_hours(
+                    signal_strength, int(profile.get("max_holding_hours", 24)),
+                ),
+                "stop_loss_pct": self._confidence_scaled_stop_loss(
+                    signal_strength, float(profile.get("stop_loss_pct", -0.03)),
+                ),
+                "take_profit_pct": self._confidence_scaled_take_profit(
+                    signal_strength, float(profile.get("take_profit_pct", 0.05)),
+                ),
                 "reason": f"{direction.upper()} {ticker}: TA={ta_component:.2f}, Sent={sentiment_component:.2f}, Profile={profile_name}",
                 "timestamp": datetime.now(),
             }
@@ -584,7 +666,8 @@ class EnsembleSignalCombiner:
                 }
             )
             simulated_open_positions.append({"ticker": ticker, "size": final_size, "direction": direction})
-            logger.info("DECISION: {} {} | ${:.0f} | Signal={:.3f} | Profile={}", direction, ticker, final_size, signal_strength, profile_name)
+            remaining_budget -= final_size
+            logger.info("DECISION: {} {} | ${:.0f} | Signal={:.3f} | Profile={} | Budget=${:.0f}", direction, ticker, final_size, signal_strength, profile_name, remaining_budget)
 
         return decisions, diagnostics
 
@@ -647,9 +730,17 @@ class EnsembleSignalCombiner:
                     entry_time = datetime.fromisoformat(entry_time)
                 except (ValueError, TypeError):
                     entry_time = None
-            max_hours = float(profile.get("max_holding_hours", 24))
 
-            if direction == "long" and signal < -0.35:
+            # Use confidence-scaled holding hours if entry signal was recorded
+            entry_signal = float(position.get("signal_strength", 0.0))
+            base_max_hours = float(profile.get("max_holding_hours", 24))
+            max_hours = float(self._confidence_scaled_holding_hours(
+                entry_signal if entry_signal != 0 else 0.3,
+                int(base_max_hours),
+            ))
+
+            # Signal reversal exit — exit immediately when signal flips
+            if direction == "long" and signal < -0.10:
                 exit_decisions.append(
                     {
                         "position_id": str(position.get("id", "")),
@@ -660,7 +751,7 @@ class EnsembleSignalCombiner:
                 )
                 continue
 
-            if direction == "short" and signal > 0.35:
+            if direction == "short" and signal > 0.10:
                 exit_decisions.append(
                     {
                         "position_id": str(position.get("id", "")),
@@ -675,7 +766,9 @@ class EnsembleSignalCombiner:
                 # Normalize tz: strip tzinfo from both sides to avoid naive vs aware mismatch
                 now_naive = now.replace(tzinfo=None) if now.tzinfo else now
                 entry_naive = entry_time.replace(tzinfo=None) if entry_time.tzinfo else entry_time
-                if (now_naive - entry_naive).total_seconds() > max_hours * 3600:
+                hours_held = (now_naive - entry_naive).total_seconds() / 3600
+
+                if hours_held > max_hours:
                     exit_decisions.append(
                         {
                             "position_id": str(position.get("id", "")),
@@ -684,6 +777,24 @@ class EnsembleSignalCombiner:
                             "timestamp": now,
                         }
                     )
+                    continue
+
+                # Signal weakening exit: if the position has been held for more
+                # than 70% of its time window and the confirming signal has dropped
+                # to near-zero, exit early to avoid mean-reverting back.
+                if hours_held > max_hours * 0.7:
+                    threshold = 0.03 if direction == "long" else -0.03
+                    if (direction == "long" and signal < threshold) or (
+                        direction == "short" and signal > -threshold
+                    ):
+                        exit_decisions.append(
+                            {
+                                "position_id": str(position.get("id", "")),
+                                "ticker": ticker,
+                                "reason": f"Signal weakened after {hours_held:.1f}h: {signal:.3f}",
+                                "timestamp": now,
+                            }
+                        )
 
         return exit_decisions
 
